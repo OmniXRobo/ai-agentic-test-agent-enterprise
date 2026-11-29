@@ -184,6 +184,7 @@ jobs:
           path: |
             dist_release/SkyGuard_SGQA-23.3.35_to_Latest_Cumulative_Patch/SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe
             dist_release/SkyGuard_SGQA-23.3.35_to_Latest_Cumulative_Patch/Manual_Install/
+            ocr-wheels/
           retention-days: 7
           compression-level: 0
   setup-exe-windows:
@@ -258,6 +259,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rollback failed" }
           if ((Get-Content "$env:INST\app\qa_platform\__init__.py" -Raw) -notmatch [regex]::Escape("""$env:BASEV""")) { throw "rollback did not restore $env:BASEV" }
           $manual = Get-ChildItem rel -Recurse -Directory -Filter "Manual_Install" | Select-Object -First 1
+          # 23.16.0: the manual folder no longer carries the OCR wheels (Setup.exe does). The rollback removed the
+          # runtime the upgrade had installed, so on this PC it must stop before changing anything ...
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($manual.FullName)\APPLY_PATCH.ps1" -InstallDir "$env:INST" -NoStart
+          if ($LASTEXITCODE -eq 0) { throw "APPLY_PATCH.ps1 without the OCR wheels should stop on a PC without the OCR runtime" }
+          if ((Get-Content "$env:INST\app\qa_platform\__init__.py" -Raw) -notmatch [regex]::Escape("""$env:BASEV""")) { throw "the refused manual upgrade changed the version" }
+          # ... and with the release's wheels put back into the folder it upgrades
+          $wheels = Get-ChildItem rel -Recurse -Directory -Filter "ocr-wheels" | Select-Object -First 1
+          New-Item -ItemType Directory -Force "$($manual.FullName)\ocr-runtime\wheels" | Out-Null
+          Copy-Item "$($wheels.FullName)\*.whl" "$($manual.FullName)\ocr-runtime\wheels\"
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$($manual.FullName)\APPLY_PATCH.ps1" -InstallDir "$env:INST" -NoStart
           if ($LASTEXITCODE -ne 0) { throw "APPLY_PATCH.ps1 failed" }
           if ((Get-Content "$env:INST\app\qa_platform\__init__.py" -Raw) -notmatch '"23.16.0"') { throw "version is not 23.16.0 after APPLY_PATCH.ps1" }
