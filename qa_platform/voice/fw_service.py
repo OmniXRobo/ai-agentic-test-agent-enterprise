@@ -107,6 +107,7 @@ class FasterWhisperService:
         return {"model": str(v.get("fw_model") or "small.en"), "port": int(v.get("fw_port") or DEFAULT_PORT),
                 "compute_type": str(v.get("fw_compute_type") or "int8"), "threads": int(v.get("fw_threads") or 0),
                 "beam_size": int(v.get("fw_beam_size") or 5), "language": str(v.get("language") or "en"),
+                "device": str(v.get("fw_device") or "cpu") if str(v.get("fw_device") or "cpu") in ("cpu", "auto", "cuda") else "cpu",
                 "auto_start": v.get("fw_auto_start", True) is not False}
 
     def selected(self) -> bool:
@@ -228,7 +229,7 @@ class FasterWhisperService:
             for _attempt in range(8):
                 args = [sys.executable, "-E", "-s", str(SERVER_SCRIPT), "--lib", str(home / "lib"), "--model",
                         str(model), "--host", "127.0.0.1", "--port", str(port), "--compute-type", cfg["compute_type"],
-                        "--threads", str(cfg["threads"]), "--beam-size", str(cfg["beam_size"]),
+                        "--threads", str(cfg["threads"]), "--beam-size", str(cfg["beam_size"]), "--device", cfg["device"],
                         "--language", cfg["language"].split("-")[0] or "en", "--log", str(self.log_file)]
                 try:
                     self._proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -296,7 +297,21 @@ class FasterWhisperService:
         threading.Thread(target=run, name="faster-whisper-start", daemon=True).start()
 
     def ensure_ready(self, timeout: float = 120.0) -> str:
-        """The URL of a running server with its model loaded; starts it when needed. Raises a clear QAError."""
+        """The URL of a running server with its model loaded; starts it when needed. Raises a clear QAError.
+
+        23.16.0: a server that was ready a moment ago is not probed again before every command (two connections and a
+        /health request each time); a failed request clears this, and the next command probes again."""
+        ready = getattr(self, "_ready", None)
+        if ready and time.monotonic() - ready[1] < 20 and (self._proc is None or self._proc.poll() is None):
+            return ready[0]
+        url = self._ensure_ready(timeout)
+        self._ready = (url, time.monotonic())
+        return url
+
+    def forget_ready(self) -> None:
+        self._ready = None
+
+    def _ensure_ready(self, timeout: float = 120.0) -> str:
         port = self.config()["port"]
         found = self.probe(port)
         if not found or "foreign" in found:

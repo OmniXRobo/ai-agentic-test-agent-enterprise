@@ -116,7 +116,37 @@
     return [...new Set(result)];
   }
 
+  // 23.16.0: the Universal Element Identification Engine (locator_engine.js) describes the element: role and
+  // accessible name, container, table row key, shadow hosts and a ranked list of independent locators, each checked
+  // for uniqueness now. The selectors worked out here before (the form-group label of OrangeHRM-style forms ...) are
+  // kept as extra alternates, so nothing that worked is lost.
   function fingerprint(el) {
+    const legacy = legacyFingerprint(el);
+    const L = window.__sgLocator;
+    if (!L) return legacy;
+    let d;
+    try { d = L.describe(el); } catch (e) { return legacy; }
+    const locs = d.locators || [];
+    // structural CSS (anchored or a full path) is the last resort: the selectors worked out before that name the
+    // element (the form-group label "From Date" ...) go first
+    const structural = (l) => l.kind === "css_anchored" || l.kind === "css_path";
+    const ranked = locs.filter((l) => l.count === 1 && !structural(l)).map((l) => l.selector);
+    const path = cssPath(el);
+    // (xpath=, role= and text= selectors are counted by the engine; querySelectorAll cannot read them)
+    const one = (sel) => { try { return L.count(sel) === 1; } catch (e) { return unique(sel.replace(/^css=/, "")); } };
+    const extra = [legacy.selector, ...legacy.alternates].filter((s) => s && s !== path && !ranked.includes(s) && one(s));
+    const weak = locs.filter((l) => l.count === 1 && structural(l)).map((l) => l.selector);
+    const all = [...ranked, ...extra, ...weak, ...(unique(path) ? [path] : []), ...locs.filter((l) => l.count !== 1).map((l) => l.selector)];
+    const seen = [...new Set(all)];
+    const out = { ...legacy, ...d, selector: seen[0] || legacy.selector, alternates: seen.slice(1, 7) };
+    out.classes = legacy.classes;
+    // a field named only by its placeholder for the engine keeps the form-group label found here ("From Date")
+    if (legacy.label && !d.label) out.label = legacy.label;
+    if (legacy.name && (!d.name || d.name === el.getAttribute("placeholder"))) out.name = legacy.name;
+    return out;
+  }
+
+  function legacyFingerprint(el) {
     const sels = selectors(el);
     return {
       selector: sels[0] || cssPath(el),
@@ -202,6 +232,18 @@
 
   function candidates(limit = 600) {
     const out = [];
+    // 23.16.0: controls without HTML semantics (a <div> with a click handler, shown with a hand cursor) are
+    // candidates too; before, self-healing could never find them because it only looked at buttons, links and inputs
+    const L = window.__sgLocator;
+    if (L) {
+      const extra = [...document.querySelectorAll("div,span,li,td,i,svg")].filter((el) => {
+        try { return getComputedStyle(el).cursor === "pointer" && L.actionable([el]) === el; } catch (e) { return false; }
+      }).slice(0, 300);
+      for (const el of extra) {
+        if (!visible(el) || el.closest("#__qa_overlay_host, #__qa_rec_host")) continue;
+        out.push(fingerprint(el));
+      }
+    }
     for (const el of allInteractive(document)) {
       if (el.closest("#__qa_overlay_host, #__qa_rec_host")) continue;
       // A label tied to a control duplicates that control; the control itself is the candidate.
@@ -209,7 +251,9 @@
       if (!visible(el)) continue;
       const fp = fingerprint(el);
       // inside a shadow root Playwright's css engine pierces open shadow DOM, so the css path from the host works
-      if (fp.shadow_host && !unique(fp.selector)) fp.selector = `${fp.shadow_host} ${cssPath(el)}`;
+      const host = hostOf(el);
+      const one = (sel) => { try { return L ? L.count(sel) === 1 : unique(sel); } catch (e) { return false; } };
+      if (host && !one(fp.selector)) fp.selector = `${host.id ? `#${host.id}` : host.tagName.toLowerCase()} ${cssPath(el)}`;
       out.push(fp);
       if (out.length >= limit) break;
     }

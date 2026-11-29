@@ -40,7 +40,8 @@ function voiceState() { return voice.speaking ? "speaking" : voice.status; }
 function logHtml() {
   if (!voice.log.length) return `<p class="ck-empty">No traffic yet. Press the mic and give an order, or type one below. Replies come back over the radio and are logged here.</p>`;
   return voice.log.slice(-60).map((m) => `<div class="vmsg ${m.who}"><span class="vwho">${m.who === "you" ? "YOU" : esc(agentName())}</span>
-    <span class="vtext" dir="auto">${esc(m.text)}</span>${m.kind && KIND_CLASS[m.kind] ? `<span class="pill ${KIND_CLASS[m.kind]}">${esc(m.kind.replace("_", " "))}</span>` : ""}</div>`).join("");
+    <span class="vtext" dir="auto">${esc(m.text)}</span>${m.kind && KIND_CLASS[m.kind] ? `<span class="pill ${KIND_CLASS[m.kind]}">${esc(m.kind.replace("_", " "))}</span>` : ""}${
+    Array.isArray(m.choices) && m.choices.length ? `<span class="vchoices">${m.choices.map((c) => `<button type="button" class="btn small" data-vsay="${esc(c.say || "")}">${esc(c.label || "")}</button>`).join(" ")}</span>` : ""}</div>`).join("");
 }
 
 // Voice LISTENING → UNDERSTANDING → <Agent> RUNNING → COMPLETED → Voice REPORTING
@@ -225,6 +226,8 @@ export async function mount(view) {
     run(() => sendCommand(text, "typed"));
   });
   view.querySelectorAll("[data-say]").forEach((b) => b.addEventListener("click", () => run(() => sendCommand(b.dataset.say, "typed"))));
+  // 23.16.0: "Did you mean ...?" buttons in the comms log open the page chosen (no local AI involved)
+  $("#ccLog").addEventListener("click", (e) => { const b = e.target.closest("[data-vsay]"); if (b && b.dataset.vsay) run(() => sendCommand(b.dataset.vsay, "typed")); });
   $("#ccYes").addEventListener("click", () => run(() => sendCommand("confirm")));
   $("#ccNo").addEventListener("click", () => run(() => sendCommand("cancel")));
 

@@ -460,6 +460,7 @@ class _Explorer:
             if row and password and (row.get("auth_method") or "form") in ("windows", "basic"):
                 opts["http_credentials"] = {"username": row["username"], "password": password}
             context = bm_new_context(b, self.headless, **opts)  # 23.9.0: one window policy
+            context.add_init_script(js("locator_engine"))  # 23.16.0: the shared element engine
             context.add_init_script(js("fingerprint"))
             context.add_init_script(js("discovery"))
             if self.visual:

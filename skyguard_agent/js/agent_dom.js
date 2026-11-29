@@ -377,6 +377,9 @@
   function observe(callback) {
     stopObserving();
     const target = (e) => {
+      // 23.16.0: with the shared element engine loaded (locator_engine.js), the clicked SVG / span becomes the control
+      // that handles it (its button, or the clickable div), exactly as the SkyGuard recorder sees it.
+      if (window.__sgLocator && e.type === "click") { try { const a = window.__sgLocator.actionable(e); if (a) return a; } catch (x) { /* fall back */ } }
       const path = e.composedPath ? e.composedPath() : [e.target];
       return path.find((n) => n.nodeType === 1 && n.matches && n.matches(INTERACTIVE)) || e.target;
     };
@@ -384,6 +387,8 @@
       if (ev && ev.isTrusted === false) return; // 23.7.0: a scripted click is not the person's (widget value changes still count)
       if (!el || el.nodeType !== 1 || el.id === "__sg_banner" || el.closest("#__sg_banner")) return;
       const d = describe(el);
+      // 23.16.0: the engine's ranked locators and fingerprint travel with the event (values are never part of them)
+      if (window.__sgLocator) { try { const f = window.__sgLocator.describe(el); d.locators = f.locators; d.fingerprint = { fp_version: f.fp_version, row_key: f.row_key, container: f.container, shadow_host: f.shadow_host, selector: f.selector, alternates: f.alternates }; } catch (x) { /* optional */ } }
       callback({ kind, at: Date.now(), url: location.href, title: clean(document.title, 120), heading: clean((document.querySelector("h1,h2") || {}).innerText, 120), element: d, ...extra });
     };
     const onClick = (e) => { const el = target(e); if (["input", "select", "textarea"].includes(el.tagName.toLowerCase()) && !["checkbox", "radio", "submit", "button", "image"].includes(el.type)) return; send("click", el, {}, e); };
@@ -409,5 +414,5 @@
   }
   function stopObserving() { if (observer) observer(); observer = null; return true; }
 
-  window.__sgAgent = { snapshot, act, element, highlight, banner, observe, stopObserving, describe, version: "1.2.0" };
+  window.__sgAgent = { snapshot, act, element, highlight, banner, observe, stopObserving, describe, version: "1.3.0" };
 })();

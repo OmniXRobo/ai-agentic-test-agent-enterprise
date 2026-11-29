@@ -57,9 +57,18 @@ def credential_variables(script: Script) -> list[str]:
 
 
 def _locator_args(step: Any) -> str:
+    """23.16.0: the recorded selector, its alternates and the engine's ranked locators (up to 6), plus the row key /
+    section that tells identical elements apart."""
     t = step.target
-    selectors = [t.selector, *[a for a in t.alternates if a != t.selector]][:4]
-    return repr(selectors)
+    selectors: list[str] = []
+    for sel in [t.selector, *(t.alternates or []), *[(x or {}).get("selector") for x in (t.locators or [])
+                                                       if isinstance(x, dict)]]:
+        if sel and sel not in selectors:
+            selectors.append(sel)
+    hint = {k: v for k, v in (("row_key", t.row_key), ("container", (t.container or {}).get("name")
+                                                        if isinstance(t.container, dict) else None),
+                               ("nearby", (t.nearby_text or "")[:60] or None)) if v}
+    return repr(selectors[:6]) + (f", {hint!r}" if hint else "")
 
 
 _RUNTIME = '''
@@ -122,15 +131,56 @@ def url(text, data):
     return target if re.match(r"^[a-z]+://", target) else urljoin(BASE_URL.rstrip("/") + "/", target.lstrip("/"))
 
 
-def find(page, selectors):
-    """The first selector that matches an element now; the others are recorded alternates."""
+_PICK_JS = r"""(els, keys) => {{
+    const shown = (e) => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    const live = els.map((e, i) => [e, i]).filter(([e]) => shown(e));
+    if (live.length === 1) return live[0][1];
+    // each match's own region: the largest ancestor that holds no other match (its row, card or section)
+    const own = live.map(([e, i]) => {{ let r = e;
+        for (let n = e.parentElement; n && n !== document.body; n = n.parentElement) {{
+            if (live.some(([o]) => o !== e && n.contains(o))) break; r = n; }}
+        return [(r.innerText || '').replace(/\\s+/g, ' '), i]; }});
+    for (const k of keys) {{
+        const hits = own.filter(([t]) => t.includes(k));
+        if (hits.length === 1) return hits[0][1];
+    }}
+    return -1;
+}}"""
+
+
+def _pick(loc, n, hint):
+    """Several elements match one locator: the visible one, else the one whose own row / card / section shows the
+    recorded row key, section name or nearby text."""
+    keys = [k for k in ((hint or {{}}).get("row_key"), (hint or {{}}).get("container"), (hint or {{}}).get("nearby")) if k]
+    try:
+        i = loc.evaluate_all(_PICK_JS, keys)
+    except Exception:
+        return None
+    return loc.nth(i) if isinstance(i, int) and i >= 0 else None
+
+
+def find(page, selectors, hint=None):
+    """23.16.0: the recorded locators, most stable first. One is used only when it matches exactly one visible element;
+    when it matches several (three identical "Select" buttons) the one inside the recorded table row / section is used,
+    and when they still cannot be told apart the step stops: the first match is never clicked blindly."""
+    several = None
     for selector in selectors:
         try:
-            if page.locator(selector).count():
-                return page.locator(selector).first
+            loc = page.locator(selector)
+            n = loc.count()
         except Exception:
             continue
-    return page.locator(selectors[0]).first
+        if n == 1:
+            return loc.first
+        if n > 1:
+            got = _pick(loc, n, hint)
+            if got is not None:
+                return got
+            several = several or (selector, n)
+    if several:
+        raise AssertionError(f"{{several[1]}} elements match {{several[0]!r}} and the recorded row / section does not tell "
+                             "them apart: nothing was clicked")
+    return page.locator(selectors[0]).first  # not on the page yet: Playwright waits for it
 
 
 def _launch(playwright):
@@ -358,7 +408,7 @@ def choose(page, locator, text, timeout, typed=None):
     option.click(timeout=timeout)
 
 
-_COUNTER_JS = """(label) => {
+_COUNTER_JS = r"""(label) => {
     const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
     const want = norm(label);
     document.querySelectorAll('[data-qa-step]').forEach((e) => e.removeAttribute('data-qa-step'));
@@ -405,6 +455,15 @@ def set_count(page, label, count, timeout):
 '''
 
 
+def _browser(requested: str) -> str:
+    """23.16.0: the exported test opens the browser chosen in Preferences (Microsoft Edge on most PCs), like playback."""
+    try:
+        from .browser import preferred
+        return preferred(requested)
+    except Exception:  # noqa: BLE001 - outside the application: what the script says
+        return requested
+
+
 def to_pytest(script: Script, datasets: list[dict[str, Any]] | None = None) -> str:
     """One pytest file for the script; ``datasets`` are [{name, values}] (one test per data set)."""
     datasets = [d for d in (datasets or []) if isinstance(d.get("values"), dict)]
@@ -441,7 +500,7 @@ def to_pytest(script: Script, datasets: list[dict[str, Any]] | None = None) -> s
         "# One test run per data set (the Test Data of the TFS Test Case and the rows imported from Excel / CSV).",
         "TEST_DATA = " + _data_literal(datasets),
     ]
-    body = _RUNTIME.format(base_url=script.base_url or "", browser=script.browser, files_folder=files_folder(script))
+    body = _RUNTIME.format(base_url=script.base_url or "", browser=_browser(script.browser), files_folder=files_folder(script))
     if uses_files(script):
         body += _FILE_HELPERS.format()
     if any(st.action in ("pick_date", "choose_option", "set_count") or (st.semantic or {}).get("intent") == "set_count"

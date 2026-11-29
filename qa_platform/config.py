@@ -98,7 +98,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "fw_compute_type": "int8",
         "fw_threads": 0,  # 0 = CTranslate2 decides
         "fw_beam_size": 5,
+        "fw_device": "cpu",  # 23.16.0: "auto" = a CUDA GPU when CTranslate2 finds one, otherwise the CPU (int8)
         "fw_auto_start": True,
+        "end_silence_ms": 700,  # 23.16.0: quiet after speech that ends a spoken command (was a fixed 1200 ms)
+        "fast_commands": True,  # 23.16.0: navigation is matched locally, never sent to the local AI
         "stt_model": "",
         "language": "en",
         "speak_replies": True,

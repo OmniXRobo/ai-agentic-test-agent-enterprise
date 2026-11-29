@@ -18,6 +18,7 @@ from ..runs import RunStore
 from ..storage.db import Database, dumps, loads
 from . import components
 from . import healing
+from . import locator_engine
 from . import semantic
 from . import smart_wait
 from .smart_wait import SmartWait
@@ -310,6 +311,7 @@ class Runner:
                     context.tracing.start(screenshots=True, snapshots=True, sources=False)
                 except Exception:
                     tracing = False
+            context.add_init_script(js("locator_engine"))  # 23.16.0: the shared element engine
             context.add_init_script(js("fingerprint"))
             context.add_init_script(js("calendar"))
             context.add_init_script(js("components"))  # 23.6.0: universal component recognition
@@ -1365,6 +1367,48 @@ class Runner:
         except Exception:
             return None
 
+    @staticmethod
+    def _frame_root(page: Any, target: Any) -> Any | None:
+        """23.16.0: the Frame the element is in (the page itself without iframes), so the element engine can read the
+        iframe's own DOM; before, self-healing was skipped for every step inside an iframe."""
+        chain = list(getattr(target, "frames", None) or [])
+        if not chain:
+            return page
+        f = page.main_frame
+        try:
+            for sel in chain:
+                h = f.locator(sel).first.element_handle(timeout=3000)
+                f = h.content_frame() if h else None
+                if f is None:
+                    return None
+        except Exception:
+            return None
+        return f
+
+    def _one(self, page: Any, scope: Any, target: Any, sel: str, loc: Any, index: int, act: Any, state: str) -> Any | None:
+        """23.16.0: a locator that matches several elements is never used on its first match. The matches are scored
+        against the recorded fingerprint (row key, container, text ...); one is used only when it clearly wins."""
+        try:
+            n = scope.locator(sel).count()
+        except Exception:
+            return loc
+        if n <= 1:
+            return loc
+        root = self._frame_root(page, target)
+        fp = locator_engine.fingerprint_of(target)
+        ranked = locator_engine.score_matches(root, sel, fp) if root is not None and fp else []
+        best = locator_engine.choose(ranked, threshold=0.5, margin=locator_engine.PICK_MARGIN)
+        if best:
+            got = locator_engine._visible_unique(root, best["selector"], 1500, state)
+            if got is not None:
+                act.log(f"{n} elements match {_short(sel)}; used the one that matches the recorded element "
+                        f"({_short(best['selector'])}, confidence {best['confidence']:.2f})", step=index)
+                return got
+        top = "; ".join(f"{_short(c['selector'])} ({c['confidence']:.2f})" for c in ranked[:3])
+        raise StepFailed(index, f"{n} elements match {_short(sel)} and none clearly matches the recorded element "
+                                f"({target.description or target.name or target.text or ''}); nothing was clicked."
+                                + (f" Candidates: {top}." if top else ""))
+
     def _locate(self, page: Any, step: Step, index: int, script: Script, act: Any, record: dict[str, Any],
                 evidence_dir: Path, visual: bool) -> Any:
         target = step.target
@@ -1373,10 +1417,15 @@ class Runner:
         scope = self._scope(page, target)
         loc = self._try(scope, target.selector, step.timeout_ms, state)
         if loc is not None or step.action == "expect_hidden":
+            if loc is not None and step.action != "expect_hidden":
+                return self._one(page, scope, target, target.selector, loc, index, act, state)
             return loc if loc is not None else scope.locator(target.selector).first
-        for alt in target.alternates:
+        for alt in [*target.alternates, *[l.get("selector") for l in (target.locators or []) if isinstance(l, dict)]]:
+            if not alt or alt == target.selector:
+                continue
             loc = self._try(scope, alt, 1500, state)
             if loc is not None:
+                loc = self._one(page, scope, target, alt, loc, index, act, state)
                 act.log(f"Primary locator failed; recorded alternate worked: {_short(alt)}", step=index)
                 return loc
         for alt in self._fingerprint_selectors(target):  # 23.7.1: recorded test id, id, label, placeholder
@@ -1397,9 +1446,9 @@ class Runner:
             if loc is not None:
                 act.log(f"Primary locator failed; AURA's approved correction worked: {_short(known)}", step=index)
                 return loc
-        if target.frames:  # self-healing reads the page's own elements; inside an iframe only alternates are tried
-            raise StepFailed(index, f"Element not found in the frame: {target.description or target.selector} "
-                                    f"(selector {_short(target.selector)}).")
+        if target.frames and self._frame_root(page, target) is None:
+            raise StepFailed(index, f"Element not found: the frame of {target.description or target.selector} "
+                                    f"({' > '.join(target.frames)}) is not on the page.")
         healed = self._heal(page, step, index, script, act, record, evidence_dir, visual)
         if healed is None:
             # 23.7.1: self-healing found no confident replacement (it keeps the fixes a person can apply); what the
@@ -1434,19 +1483,33 @@ class Runner:
                                       test_case_id=script.test_case_id, user_story_id=script.user_story_id) as h:
                 h.event(names.SELFHEALING_STARTED, f"Original locator failed: {_short(target.selector)}")
                 h.progress(30, "Analyzing the page DOM for candidate elements")
-                try:
-                    candidates = page.evaluate("window.__qaFp ? window.__qaFp.candidates() : []")
-                except Exception:
-                    candidates = []
-                ranked = healing.rank(target, candidates, exclude={target.selector})
+                # 23.16.0: the element engine scores every element of the page or the iframe (open shadow roots too,
+                # and controls without HTML semantics) against the recorded fingerprint, including the table row's
+                # business key and the container; the older scoring is the fallback for a page without the engine.
+                root = self._frame_root(page, target) or page
+                ranked = []
+                engine = locator_engine._engine_ready(root)
+                if engine:
+                    ranked = [{"selector": c["selector"], "alternates": (c.get("fingerprint") or {}).get("alternates", []),
+                               "confidence": c["confidence"], "signals": c.get("signals", {}), "unique": c.get("unique", True), "same_parent_as_next": c.get("same_parent_as_next", False),
+                               "fingerprint": c.get("fingerprint", {})}
+                              for c in locator_engine.find_by_fingerprint(root, locator_engine.fingerprint_of(target))
+                              if c.get("selector") != target.selector]
+                if not ranked:
+                    try:
+                        candidates = root.evaluate("window.__qaFp ? window.__qaFp.candidates() : []")
+                    except Exception:
+                        candidates = []
+                    ranked = healing.rank(target, candidates, exclude={target.selector})
+                    engine = False
                 h.progress(60, f"Scored {len(ranked)} candidate elements")
-                chosen = healing.choose(ranked)
+                chosen = locator_engine.choose(ranked) if engine else healing.choose(ranked)
                 verified = None
                 if chosen:
-                    verified = self._try(page, chosen["selector"], 2000, "visible")
+                    verified = self._try(root, chosen["selector"], 2000, "visible")
                     if verified is not None:
                         try:
-                            if page.locator(chosen["selector"]).count() != 1:
+                            if root.locator(chosen["selector"]).count() != 1:
                                 verified = None
                         except Exception:
                             verified = None

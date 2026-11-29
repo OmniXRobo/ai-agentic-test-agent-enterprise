@@ -654,6 +654,7 @@ class ScriptStudio:
                 pw = start_playwright()
                 browser = launch(pw, None, headless=True)
                 context = browser.new_context(**context_options(True, ignore_https_errors=True))
+                context.add_init_script(js("locator_engine"))  # 23.16.0: the shared element engine
                 context.add_init_script(js("fingerprint"))
                 page = context.new_page()
                 walker = StepWalker(LiveDriver(page), req.base_url, role=role, credentials=creds, datasets=datasets,

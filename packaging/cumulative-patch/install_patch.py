@@ -1,5 +1,11 @@
-r"""SkyGuard QA 23.15.1 cumulative upgrade from 23.3.35 (includes 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2,
-23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1 and 23.15.0).
+r"""SkyGuard QA 23.16.0 cumulative upgrade from 23.3.35 (includes 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2,
+23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1, 23.15.0
+and 23.15.1).
+23.16.0 makes voice commands fast (one speech-model pass per command, page names answered instantly from the
+application's own menu in English and Arabic without the local AI) and adds the Universal Element Identification
+Engine (one fingerprint and ranked locators for recording, playback, healing, the AI automation and the extension; an
+ambiguous element is never clicked). An OCR runtime that is already installed and identical is kept (no unpacking, no
+locked DLLs).
 23.15.1 makes "Generate test cases with AI" on the Test Cases page work with a local model (it stopped with "The
 On-Premise AI did not return valid structured output" while AI Test Design worked) and makes it faster: the answer
 format is enforced by the AI server like on AI Test Design, an almost-right answer is repaired, and only the cases the
@@ -56,13 +62,13 @@ Every step is printed; nothing is downloaded.
     python install_patch.py rollback --app <app folder> [--backup <backup folder>] [--restore-database]
 
 apply:
-  1. detects the installation and its version (23.3.35 to 23.15.0; 23.15.1 to apply again); any other version is
+  1. detects the installation and its version (23.3.35 to 23.15.1; 23.16.0 to apply again); any other version is
      refused before anything is changed (``detect`` prints what was found as JSON, for the Setup wizard),
   2. checks every file of the patch against PATCH_MANIFEST.json (SHA-256), the OCR wheels included,
   3. checks free disk space and that the application and data folders can be written. A protected application folder
      (for example a machine-wide programs folder, which a standard user cannot change) is never forced: the installer stops and
      explains, or with --side-by-side <folder> copies the application to a folder of the user (by default
-     %LOCALAPPDATA%\SkyGuardQA\app-23.15.1), patches that copy and writes START_SKYGUARD_23.15.1.cmd next to it; the
+     %LOCALAPPDATA%\SkyGuardQA\app-23.16.0), patches that copy and writes START_SKYGUARD_23.16.0.cmd next to it; the
      original folder and the data are not changed,
   4. checks the application is not running (its port does not answer),
   5. backs up every application file it replaces, the database and the agent's knowledge database (SQLite online
@@ -108,11 +114,11 @@ import time
 import zipfile
 from pathlib import Path
 
-PATCH_VERSION = "23.15.1"
+PATCH_VERSION = "23.16.0"
 BASELINE = ("23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, "
-            "23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1 or 23.15.0")
+            "23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1, 23.15.0 or 23.15.1")
 RELEASES = ("23.3.35", "23.4.0", "23.5.0", "23.6.0", "23.6.1", "23.7.0", "23.7.1", "23.7.2", "23.8.0", "23.9.0", "23.10.0",
-            "23.11.0", "23.11.1", "23.11.2", "23.12.0", "23.13.0", "23.13.1", "23.13.2", "23.13.3", "23.14.0", "23.14.1", "23.15.0")
+            "23.11.0", "23.11.1", "23.11.2", "23.12.0", "23.13.0", "23.13.1", "23.13.2", "23.13.3", "23.14.0", "23.14.1", "23.15.0", "23.15.1")
 BASELINES = (*RELEASES, PATCH_VERSION)
 OCR_PACKAGES = ("rapidocr", "onnxruntime", "cv2", "numpy", "PIL")
 MSVC_DIR = "_msvc"  # Microsoft C++ runtime DLLs for the OCR worker (see ocr_worker._load_msvc)
@@ -316,12 +322,53 @@ def ocr_wheels(patch_dir: Path) -> list[Path]:
     return sorted((patch_dir / "ocr-runtime" / "wheels").glob("*.whl"))
 
 
-def check_ocr_wheels(patch_dir: Path) -> None:
+def wanted_wheels(patch_dir: Path) -> dict[str, str]:
     listed = patch_dir / "ocr-runtime" / "WHEELS.json"
-    if not listed.exists():
+    return json.loads(listed.read_text(encoding="utf-8")) if listed.exists() else {}
+
+
+def _installed_runtimes(app: Path) -> list[list[str]]:
+    """The wheel lists of the complete OCR runtimes earlier patches installed (in the app or the user folder)."""
+    out = []
+    for base in {ocr_base(app), user_dir() / "ocr", app / "runtime" / "ocr"}:
+        stamp = base / "site-packages" / "SKYGUARD_OCR_RUNTIME.json"
+        try:
+            have = json.loads(stamp.read_text(encoding="utf-8")).get("wheels") or []
+        except (OSError, ValueError):
+            continue
+        if have and all((base / "site-packages" / p).is_dir() for p in OCR_PACKAGES):
+            out.append(have)
+    return out
+
+
+def ocr_current(app: Path, wheel_names: list[str] | set[str]) -> bool:
+    """23.16.0: the OCR runtime installed by an earlier patch is exactly this release's (same wheel files)."""
+    return bool(wheel_names) and any(set(h) == set(wheel_names) for h in _installed_runtimes(app))
+
+
+def check_ocr_wheels(patch_dir: Path, app: Path | None = None, python: str | None = None) -> None:
+    want = wanted_wheels(patch_dir)
+    if not want:
         return
-    want = json.loads(listed.read_text(encoding="utf-8"))
     have = {p.name: p for p in ocr_wheels(patch_dir)}
+    if not have and app is not None:
+        # 23.16.0: the manual folder of the release zip does not repeat the OCR wheels (they are inside Setup.exe).
+        # That is fine when this PC already has exactly this OCR runtime, or cannot use it; otherwise stop before
+        # anything is changed and say which file carries it.
+        if ocr_current(app, set(want)):
+            say("The OCR runtime of this release is already installed; it is kept as it is.")
+            return
+        if _installed_runtimes(app):
+            # an earlier release's runtime (23.9.0 to 23.14.1 differ from 23.15.x in a few minor wheel versions): kept;
+            # the verification below probes the OCR engine and restores everything if it does not work
+            say("An OCR runtime from an earlier release is installed and is kept (Setup.exe would install this "
+                "release's); the OCR engine is checked during verification.")
+            return
+        if python and python_tag(python) != "win32-cp313-64bit":
+            return
+        raise PatchError("This PC does not have the OCR runtime of this release yet, and this folder does not carry it "
+                         "(it is inside the Setup .exe of the same zip, to keep the download small). Nothing was changed. "
+                         "Run SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe from the same zip instead (see README_FIRST.txt).")
     bad = [n for n, d in want.items() if n not in have or sha256(have[n]) != d] + sorted(set(have) - set(want))
     if bad:
         raise PatchError("The OCR runtime files are damaged or changed: " + ", ".join(bad[:5]) + ". Extract the zip again.")
@@ -373,6 +420,11 @@ def ocr_base(app: Path) -> Path:
 def install_ocr(patch_dir: Path, app: Path, python: str, stamp: str, force: bool = False) -> dict:
     """Unpack the OCR wheels into a staging folder, then swap it in. Returns what rollback needs."""
     wheels = ocr_wheels(patch_dir)
+    if not force and ocr_current(app, {w.name for w in wheels} or set(wanted_wheels(patch_dir))):
+        # 23.16.0: differential install: an identical runtime is not unpacked again (faster, and the DLLs a running
+        # OCR worker may still hold are never touched)
+        say("The OCR runtime already installed is this release's (same wheel files): kept, nothing unpacked.")
+        return {"installed": False, "reason": "already current"}
     if not wheels:
         say("No OCR runtime in this patch folder; the OCR engine is left as it is.")
         return {"installed": False, "reason": "no wheels"}
@@ -689,6 +741,23 @@ ok = (g['properties']['test_cases']['maxItems'] == 2
 print('ok' if ok else '23.15.1 test case generation fixes incomplete')
 """
 
+RELEASE_231600_LOAD = r"""
+from pathlib import Path
+from qa_platform.voice import fast_router, nav_registry, intents
+from qa_platform.automation import locator_engine
+from qa_platform.automation.browser import js
+m1 = fast_router.route('open scheduled runs')
+m2 = fast_router.route('افتح الإشعارات')
+m3 = fast_router.route('افتح سير عمل الوكلاء')
+ok = (m1 is not None and m1.kind == 'open_page' and m1.route == 'scheduled-runs'
+      and m2 is not None and m2.route == 'notifications' and m3 is not None and m3.route == 'workflow'
+      and len(nav_registry.menu()) >= 40 and 'scheduled-runs' in {p[0] for p in intents.PAGES}
+      and 'window.__sgLocator' in js('locator_engine') and 'actionable' in js('locator_engine')
+      and locator_engine.choose([{'confidence': 0.9}, {'confidence': 0.88}]) is None
+      and Path('qa_platform/voice/whisper_server.py').read_text(encoding='utf-8').count('encode_once') >= 1)
+print('ok' if ok else '23.16.0 voice router or element engine incomplete')
+"""
+
 ITEST_TABLES = {"itest_targets", "itest_runs", "itest_results", "itest_cases", "itest_audit", "sec_findings", "sec_app_maps",
                 "ai_analyses", "email_outbox"}
 VOICE_SECTION_KEYS = ("stt_engine", "stt_api", "language", "fw_model", "fw_port", "fw_compute_type", "radio_voice",
@@ -893,6 +962,11 @@ def verify(app: Path, data: Path, python: str, before_counts: dict[str, int] | N
         check("Test Cases page AI generation: schema, lenient JSON, faster review (23.15.1)", r151 == "ok", r151)
     except PatchError as exc:
         check("Test Cases page AI generation: schema, lenient JSON, faster review (23.15.1)", False, str(exc))
+    try:
+        r160 = run_py(python, app, data, RELEASE_231600_LOAD).splitlines()[-1]
+        check("Fast voice commands and element engine (23.16.0)", r160 == "ok", r160)
+    except PatchError as exc:
+        check("Fast voice commands and element engine (23.16.0)", False, str(exc))
     # 23.14.0: the Arabic voice and speech model are detected and reported, never installed or downloaded here
     inv = voice_inventory(app, data)
     report["voice"] = inv
@@ -1005,7 +1079,7 @@ def apply(args: argparse.Namespace) -> int:
     patch_dir = Path(__file__).resolve().parent
     python = args.python or sys.executable
     step(f"SkyGuard QA {PATCH_VERSION}: cumulative upgrade from 23.3.35 "
-         "(23.4.0 + 23.5.0 + 23.6.0 + 23.6.1 + 23.7.0 + 23.7.1 + 23.7.2 + 23.8.0 + 23.9.0 + 23.10.0 + 23.11.0 + 23.11.1 + 23.11.2 + 23.12.0 + 23.13.0 + 23.13.1 + 23.13.2 + 23.13.3 + 23.14.0 + 23.14.1 + 23.15.0 + 23.15.1)")
+         "(23.4.0 + 23.5.0 + 23.6.0 + 23.6.1 + 23.7.0 + 23.7.1 + 23.7.2 + 23.8.0 + 23.9.0 + 23.10.0 + 23.11.0 + 23.11.1 + 23.11.2 + 23.12.0 + 23.13.0 + 23.13.1 + 23.13.2 + 23.13.3 + 23.14.0 + 23.14.1 + 23.15.0 + 23.15.1 + 23.16.0)")
     app, root, data = locate(args.app, args.data)
     before = version_of(app)
     if not writable(app):
@@ -1027,7 +1101,7 @@ def apply(args: argparse.Namespace) -> int:
 
     step("Checking the patch files (SHA-256)")
     files = check_payload(patch_dir)
-    check_ocr_wheels(patch_dir)
+    check_ocr_wheels(patch_dir, app, python)
     say(f"{len(files)} files and {len(ocr_wheels(patch_dir))} OCR runtime wheels verified.")
 
     step("Checking disk space, permissions and that the application is stopped")

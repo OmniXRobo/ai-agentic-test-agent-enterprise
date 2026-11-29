@@ -126,7 +126,7 @@ async function waitForLoad(tabId, timeoutMs = 30000) {
 }
 
 async function inject(tabId) {
-  const res = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["lib/agent_dom.js"] });
+  const res = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["lib/locator_engine.js", "lib/agent_dom.js"] });
   return res.map((r) => r.frameId);
 }
 
@@ -213,7 +213,7 @@ async function perform(tabId, action) {
 // ---- the person's own actions (guided learning, manual intervention) ----------------------------------------------
 async function observe(tabId, on) {
   try {
-    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["lib/agent_dom.js"] });
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["lib/locator_engine.js", "lib/agent_dom.js"] });
     await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: (enable) => enable
       ? window.__sgAgent.observe((e) => chrome.runtime.sendMessage({ type: "sg-observed", event: e }))
       : window.__sgAgent.stopObserving(), args: [on] });

@@ -93,6 +93,8 @@ def main() -> None:
     shutil.copy2(REPO / "qa_platform" / "voice" / "whisper_server.py", comp / "whisper_server.py")
     # the shared files must be the same as SkyGuard's
     for a, b in ((REPO / "skyguard_agent" / "js" / "agent_dom.js", stage / "extension" / "lib" / "agent_dom.js"),
+                 (REPO / "qa_platform" / "automation" / "js" / "locator_engine.js",  # 23.16.0 shared element engine
+                  stage / "extension" / "lib" / "locator_engine.js"),
                  (REPO / "web" / "js" / "secret-check.js", stage / "extension" / "lib" / "secret-check.js"),
                  (REPO / "web" / "js" / "wav-recorder.js", stage / "extension" / "lib" / "wav-recorder.js")):
         if a.read_bytes() != b.read_bytes():

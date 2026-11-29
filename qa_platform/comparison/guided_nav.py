@@ -29,6 +29,17 @@ from skyguard_agent import navrec as _nr
 from ..errors import QAError
 
 AGENT_JS = Path(__file__).resolve().parents[2] / "skyguard_agent" / "js" / "agent_dom.js"
+ENGINE_JS = Path(__file__).resolve().parents[1] / "automation" / "js" / "locator_engine.js"  # 23.16.0 shared engine
+
+
+def _agent_js() -> str:
+    try:
+        engine = ENGINE_JS.read_text(encoding="utf-8") + "\n;"
+    except OSError:
+        engine = ""
+    return engine + AGENT_JS.read_text(encoding="utf-8")
+
+
 MAX_EVENTS = _nr.MAX_EVENTS
 _now = _nr._now
 events_to_recording = _nr.events_to_recording
@@ -63,13 +74,13 @@ class Recorder:
         ctx = ex.page.context
         if not getattr(ctx, "_sg_guided", False):
             ctx.expose_binding("__sgGuided", self.on_event)
-            ctx.add_init_script(AGENT_JS.read_text(encoding="utf-8") +
+            ctx.add_init_script(_agent_js() +
                                 "\n;try{window.__sgAgent.observe(e => window.__sgGuided && window.__sgGuided(e));}"
                                 "catch(e){}")
             ctx._sg_guided = True
         for frame in ex.page.frames:
             try:
-                frame.evaluate(AGENT_JS.read_text(encoding="utf-8") +
+                frame.evaluate(_agent_js() +
                                "\n;window.__sgAgent.observe(e => window.__sgGuided && window.__sgGuided(e)); true")
             except Exception:
                 pass

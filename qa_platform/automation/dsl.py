@@ -79,6 +79,17 @@ class Target(BaseModel):
     nearby_text: str | None = None
     form: str | None = None
     shadow_host: str | None = None
+    # 23.16.0 Universal Element Identification Engine (js/locator_engine.js). Older recordings simply lack these and
+    # play back as before; new ones carry the ranked locators (each checked unique when recorded), the business key
+    # of the table row / list item the element belongs to, its column, its named container and its shadow hosts.
+    fp_version: int | None = None
+    locators: list[dict[str, Any]] = []
+    title: str | None = None
+    row_key: str | None = None
+    column: str | None = None
+    container: dict[str, Any] | None = None
+    shadow_path: list[str] = []
+    interactive: bool | None = None
 
 
 class Step(BaseModel):
