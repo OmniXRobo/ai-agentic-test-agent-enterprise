@@ -28,6 +28,8 @@ class CommandIn(BaseModel):
     conversation_id: str = Field(min_length=8, max_length=64, pattern=r"^[\w-]+$")
     source: Literal["speech", "typed"] = "typed"
     page: PageIn | None = None
+    # 23.16.0: measured in the browser (capture, end-of-speech wait, transcription request), for diagnostics only
+    timings: dict[str, float] | None = Field(default=None, max_length=12)
 
 
 class VoiceSettingsIn(BaseModel):
@@ -37,6 +39,11 @@ class VoiceSettingsIn(BaseModel):
     stt_api: Literal["whisper_cpp", "openai", "faster_whisper"] | None = None
     fw_model: str | None = Field(default=None, max_length=60, pattern=r"^[A-Za-z0-9._-]+$")
     fw_compute_type: Literal["int8", "int8_float32", "float32", "default"] | None = None
+    fw_beam_size: int | None = Field(default=None, ge=1, le=10)  # 23.16.0
+    fw_threads: int | None = Field(default=None, ge=0, le=64)
+    fw_device: Literal["cpu", "auto"] | None = None
+    end_silence_ms: int | None = Field(default=None, ge=300, le=3000)
+    fast_commands: bool | None = None
     stt_model: str | None = Field(default=None, max_length=120)
     language: str | None = Field(default=None, pattern=r"^([a-z]{2}(-[A-Za-z]{2})?|auto)$")
     speak_replies: bool | None = None
@@ -72,7 +79,15 @@ class SpeakIn(BaseModel):
 @router.post("/commands")
 def command(body: CommandIn, rt: Runtime = Depends(runtime)) -> dict[str, Any]:
     page = body.page.model_dump() if body.page else None
-    return {"ok": True, **rt.voice.handle(body.text, conversation_id=body.conversation_id, source=body.source, page=page)}
+    return {"ok": True, **rt.voice.handle(body.text, conversation_id=body.conversation_id, source=body.source, page=page,
+                                          client_timings=body.timings)}
+
+
+@router.get("/performance")
+def performance(rt: Runtime = Depends(runtime)) -> dict[str, Any]:
+    """23.16.0 advanced diagnostics: timings of the last voice commands, the speech server's set-up and the CPU and
+    memory use of this application and the speech server."""
+    return {"ok": True, **rt.voice.performance()}
 
 
 class InterpretIn(BaseModel):
@@ -99,8 +114,8 @@ async def transcribe(request: Request, rt: Runtime = Depends(runtime)) -> dict[s
     if len(audio) > MAX_AUDIO_BYTES:
         raise QAError("VOICE_AUDIO_TOO_LARGE", "The recording is too long. Keep commands under a minute.", status=413)
     content_type = request.headers.get("content-type", "audio/wav").split(";")[0]
-    text = await run_in_threadpool(rt.voice.transcribe, audio, content_type)
-    return {"ok": True, "text": text}
+    out = await run_in_threadpool(rt.voice.transcribe_full, audio, content_type)
+    return {"ok": True, **out}
 
 
 @router.post("/warmup")

@@ -69,7 +69,7 @@ def test_the_extension_carries_the_same_name():
     m = json.loads(read(EXT / "manifest.json"))
     assert m["name"] == f"SkyGuard {NAME}" and m["short_name"] == NAME
     assert m["action"]["default_title"] == f"SkyGuard {NAME}"
-    assert m["version"] == "1.5.0"
+    assert m["version"] in ("1.5.0", "1.6.0")  # 1.6.0 (23.16.0) keeps the name
     for f in ("sidepanel.html", "options.html"):
         assert NAME in read(EXT / f) and "AI Agent" not in read(EXT / f)
 

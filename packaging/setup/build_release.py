@@ -1,4 +1,4 @@
-"""Builds the two release zips of SkyGuard QA 23.15.0 (run on a build machine with internet; installing needs none):
+"""Builds the two release zips of SkyGuard QA 23.16.0 (run on a build machine with internet; installing needs none):
 
     SkyGuard_SGQA-23.3.35_to_Latest_Cumulative_Patch.zip
         SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe   the wizard (Welcome, Detect, Backup, Install, Verify,
@@ -6,7 +6,11 @@
         README_FIRST.txt, RELEASE_INCLUSION_MANIFEST.md, INSTALLATION_GUIDE.md, SECURITY_REPORT.md, sbom.cdx.json,
         TEST_REPORT.md + test-results/, KNOWN_LIMITATIONS.md, the other release documents, SHA256SUMS.txt
         Manual_Install/                                     the same upgrade without the .exe (APPLY_PATCH.cmd), for
-                                                            PCs where a downloaded .exe may not be started
+                                                            PCs where a downloaded .exe may not be started. 23.16.0:
+                                                            without a second copy of the OCR wheels (they are in
+                                                            Setup.exe); it upgrades every PC that already has an
+                                                            OCR runtime (installed by Setup from 23.9.0 on)
+    PACKAGE_SIZE_REPORT.md (next to the zips, with --previous-zip): measured sizes against the previous release zip
     SkyGuard_Offline_Edge_Chrome_Agent_Extension.zip
         the MV3 extension 1.3.1 with its local companion and offline runtimes (new installs: INSTALL.cmd) and the
         update for an installed companion (UPDATE_EXTENSION.cmd)
@@ -38,16 +42,18 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-VERSION = "23.15.0"
-EXT_VERSION = "1.5.0"
+VERSION = "23.16.0"
+EXT_VERSION = "1.6.0"
 PATCH_NAME = "SkyGuard_SGQA-23.3.35_to_Latest_Cumulative_Patch"
 SETUP_NAME = "SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe"
 EXT_NAME = "SkyGuard_Offline_Edge_Chrome_Agent_Extension"
-STAGE_NAME = "SkyGuard_SGQA-23.3.35_to_23.15.0_Patch_Files"  # build_patch.py
-DOCS = REPO / "docs" / "release-23.15.0"
+STAGE_NAME = "SkyGuard_SGQA-23.3.35_to_23.16.0_Patch_Files"  # build_patch.py
+DOCS = REPO / "docs" / "release-23.16.0"
 TOP_DOCS = ("RELEASE_INCLUSION_MANIFEST.md", "INSTALLATION_GUIDE.md", "SECURITY_REPORT.md", "TEST_REPORT.md",
             "KNOWN_LIMITATIONS.md", "FINAL_RELEASE_REPORT.md", "SOURCE_ARCHITECTURE_AUDIT.md", "PATCH_CHANGELOG.md",
-            "USER_GUIDE.md", "ROOT_CAUSE_ANALYSIS.md", "COMPATIBILITY_MATRIX.md", "DEPENDENCY_INVENTORY.md")
+            "USER_GUIDE.md", "ROOT_CAUSE_ANALYSIS.md", "COMPATIBILITY_MATRIX.md", "DEPENDENCY_INVENTORY.md",
+            # 23.16.0
+            "VOICE_PERFORMANCE_REPORT.md", "BROWSER_AUTOMATION_TEST_REPORT.md")
 SETUP_PAYLOAD = ("install_patch.py", "PATCH_MANIFEST.json", "stop_skyguard.ps1", "APPLY_PATCH.ps1", "ROLLBACK_PATCH.cmd",
                  "VERIFY_PATCH.cmd")
 
@@ -205,6 +211,68 @@ def build_extension(out: Path, cache: str | None, name: str = EXT_NAME) -> tuple
     return zpath, manifest
 
 
+def _component(name: str) -> str:
+    parts = name.split("/")
+    if len(parts) > 2 and parts[1] == "Manual_Install":
+        return "Manual_Install/" + parts[2]
+    return parts[1] if len(parts) > 1 else name
+
+
+def size_report(rel: Path, previous: Path, built: Path | None = None) -> str:
+    """23.16.0: measured sizes (bytes, never estimates) of this release folder / zip against the previous zip."""
+    import collections
+    why = {SETUP_NAME: "the installer with its payload: the application files, the offline OCR runtime wheels "
+                       "(RapidOCR, ONNX Runtime, OpenCV, NumPy, Pillow ...) and the installer itself",
+           "Manual_Install/app": "the changed application files (the cumulative upgrade from 23.3.35)",
+           "Manual_Install/tests": "the regression tests and their offline fixture sites (VERIFY_PATCH.cmd)",
+           "Manual_Install/browser-extension-update": "the extension 1.6.0 and its companion update",
+           "Manual_Install/ocr-runtime": "the list of OCR wheels (SHA-256); the wheels themselves are in Setup.exe"}
+    with zipfile.ZipFile(previous) as z:
+        prev_files = [i for i in z.infolist() if not i.is_dir()]
+    prev_comp = collections.Counter()
+    for i in prev_files:
+        prev_comp[_component(i.filename)] += i.compress_size
+    if built is not None:
+        with zipfile.ZipFile(built) as z:
+            files = [(i.filename, i.compress_size, i.file_size) for i in z.infolist() if not i.is_dir()]
+        size = built.stat().st_size
+    else:
+        files = [(f"{rel.name}/{p.relative_to(rel).as_posix()}", p.stat().st_size, p.stat().st_size)
+                 for p in rel.rglob("*") if p.is_file()]
+        size = sum(f[1] for f in files)
+    comp = collections.Counter()
+    for name, csize, _ in files:
+        comp[_component(name)] += csize
+    psize = previous.stat().st_size
+    mb = lambda b: f"{b / 1048576:,.1f} MB"  # noqa: E731
+    lines = [f"# Package size report: SkyGuard QA {VERSION}", "",
+             "Measured on the built files (bytes as stored in the zip); nothing here is estimated.", "",
+             "| | Previous release zip | This release zip | Change |", "|---|---:|---:|---:|",
+             f"| Size | {mb(psize)} ({psize:,} bytes) | {mb(size)} ({size:,} bytes)"
+             + ("" if built else " (folder, before zipping)")
+             + f" | {100 * (psize - size) / psize:.1f}% smaller |",
+             f"| Files | {len(prev_files)} | {len(files)} | {len(files) - len(prev_files):+d} |", "",
+             f"Previous: `{previous.name}`.", "", "## Largest components of this release", "",
+             "| Component | Size in zip | Previous | Why it is needed |", "|---|---:|---:|---|"]
+    for name, b in comp.most_common(8):
+        lines.append(f"| {name} | {mb(b)} | {mb(prev_comp.get(name, 0))} | {why.get(name, 'release document or check file')} |")
+    gone = [n for n in prev_comp if n not in comp and prev_comp[n] > 1048576]
+    lines += ["", "## What was removed and why", "",
+              "* The second copy of the OCR runtime wheels in `Manual_Install/ocr-runtime/wheels` "
+              f"({mb(prev_comp.get('Manual_Install/ocr-runtime', 0))} in the previous zip). The same wheels are inside "
+              "Setup.exe. The manual installer keeps their SHA-256 list. On a PC that already has this runtime (23.15.x) "
+              "it is kept; an earlier release's runtime (23.9.0 to 23.14.1) is kept and the OCR engine is checked during "
+              "verification; on a PC with no OCR runtime it stops before changing anything and asks for Setup.exe."]
+    lines += [f"* {n}: {mb(prev_comp[n])}" for n in gone if n != "Manual_Install/ocr-runtime"]
+    lines += ["* Never in the package: logs, screenshots and run evidence, caches and `__pycache__`, old zips, "
+              "databases, git history, node_modules, and the speech / language models (the installed ones are reused).",
+              "", "## What was kept on purpose", "",
+              "* Every runtime dependency the application needs offline: the OCR runtime (in Setup.exe), the "
+              "application files, the extension update, the logos, robot images and fonts under `web/`.",
+              "* The release documents and the regression tests (small).", ""]
+    return "\n".join(lines)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -214,6 +282,7 @@ def main() -> None:
     ap.add_argument("--skip-extension", action="store_true")
     ap.add_argument("--patch-name", default=PATCH_NAME)
     ap.add_argument("--extension-name", default=EXT_NAME)
+    ap.add_argument("--previous-zip", help="the previous release's patch zip: PACKAGE_SIZE_REPORT.md compares with it")
     args = ap.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -237,13 +306,25 @@ def main() -> None:
         shutil.copytree(DOCS / "evidence", rel / "evidence")
     if args.test_results:
         shutil.copytree(args.test_results, rel / "test-results")
-    shutil.copytree(stage, rel / "Manual_Install")
+    # 23.16.0: the manual folder no longer repeats the OCR wheels that Setup.exe already carries (about 117 MB, half of
+    # the previous zip). WHEELS.json stays, so the installer knows the runtime it needs and checks the PC has it.
+    shutil.copytree(stage, rel / "Manual_Install", ignore=lambda d, names: names if Path(d).name == "wheels" and
+                    Path(d).parent.name == "ocr-runtime" else [])
+    (rel / "Manual_Install" / "ocr-runtime" / "WHERE_ARE_THE_WHEELS.txt").write_text(
+        "The OCR runtime wheels of this release are inside SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe (one copy\r\n"
+        "per zip). APPLY_PATCH.cmd in this folder upgrades a PC that already has an OCR runtime (installed by Setup\r\n"
+        "from 23.9.0 on; it is kept and checked). On a PC without one, it stops before changing anything and asks for\r\n"
+        "Setup.exe.\r\n",
+        encoding="utf-8")
     (rel / "sbom.cdx.json").write_text(json.dumps(sbom(stage, setup, ext_manifest, args.extension_name), indent=1), encoding="utf-8")
     for p in (rel / "README_FIRST.txt",):
         p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
     sums(rel)
     zpath = out / f"{args.patch_name}.zip"
     zip_folder(rel, zpath)
+    if args.previous_zip:  # the final size of the zip itself, measured after it is written
+        rep = out / "PACKAGE_SIZE_REPORT.md"
+        rep.write_text(size_report(rel, Path(args.previous_zip), zpath), encoding="utf-8")
     result = {"patch_zip": str(zpath), "patch_sha256": sha(zpath), "setup_sha256": sha(setup),
               "size_mb": round(zpath.stat().st_size / 1048576, 1)}
     if ext_zip:

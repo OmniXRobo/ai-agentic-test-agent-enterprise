@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 ENGINE = "faster-whisper"
-SERVER_VERSION = "23.15.0"
+SERVER_VERSION = "23.16.0"
 MAX_BODY = 25 * 1024 * 1024
 RATE = 16000
 
@@ -51,8 +51,11 @@ log = logging.getLogger("whisper_server")
 class Engine:
     """Loads the model once (in the background, so /health answers at once) and transcribes one request at a time."""
 
-    def __init__(self, model: str, device: str, compute_type: str, threads: int, language: str, beam_size: int) -> None:
+    def __init__(self, model: str, device: str, compute_type: str, threads: int, language: str, beam_size: int,
+                 languages: str = "ar,en") -> None:
         self.model_ref = model
+        # 23.16.0: with "auto", only these languages can be detected (English and Arabic by default)
+        self.languages = [x.strip() for x in (languages or "ar,en").split(",") if x.strip()] or ["ar", "en"]
         self.device = device
         self.compute_type = compute_type
         self.threads = threads
@@ -76,17 +79,33 @@ class Engine:
             if not os.path.isfile(os.path.join(self.model_ref, "model.bin")):
                 raise FileNotFoundError(f"No Faster-Whisper model (model.bin) in {self.model_ref}")
             compute = self.compute_type
+            device = self.device
+            if device == "auto":
+                # 23.16.0: a CUDA GPU when CTranslate2 finds one (float16), otherwise the CPU with int8
+                try:
+                    device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+                except Exception:
+                    device = "cpu"
+                if device == "cuda" and compute == "int8":
+                    compute = "float16"
             try:
-                self.model = WhisperModel(self.model_ref, device=self.device, compute_type=compute,
+                self.model = WhisperModel(self.model_ref, device=device, compute_type=compute,
                                           cpu_threads=self.threads, local_files_only=True)
-            except ValueError:
-                # A CPU without int8 support: fall back to what CTranslate2 picks for this machine.
-                compute = "default"
-                self.model = WhisperModel(self.model_ref, device=self.device, compute_type=compute,
-                                          cpu_threads=self.threads, local_files_only=True)
+            except (ValueError, RuntimeError):
+                # A CPU without int8 support, or a GPU that cannot be used: what CTranslate2 picks on the CPU.
+                device, compute = "cpu", ("int8" if device == "cuda" else "default")
+                try:
+                    self.model = WhisperModel(self.model_ref, device=device, compute_type=compute,
+                                              cpu_threads=self.threads, local_files_only=True)
+                except ValueError:
+                    compute = "default"
+                    self.model = WhisperModel(self.model_ref, device=device, compute_type=compute,
+                                              cpu_threads=self.threads, local_files_only=True)
+            self.device = device
             self.compute_type = compute
-            # One short pass so the first real sentence is not slowed down by lazy initialisation.
-            self._run(_silence(0.5), self.language, None)
+            # Warm-up: one pass over a short sound (not silence, which VAD would skip) so the first real sentence is
+            # not slowed down by lazy initialisation of the encoder, the decoder and the VAD model.
+            self.run(_tone(1.0), self.language, None)
             self.loaded_in = round(time.monotonic() - started, 1)
             self.state = "ok"
             log.info("model %s loaded in %.1fs (%s, %s)", self.model_ref, self.loaded_in, self.device, compute)
@@ -95,13 +114,18 @@ class Engine:
             log.error("model could not be loaded: %s\n%s", self.error, traceback.format_exc())
 
     ARABIC = re.compile(r"[\u0600-\u06FF]")
+    # 23.16.0: a spoken command is a few words. A limit on the words written stops the rare runaway answer (the same
+    # letter repeated for seconds on a noisy recording) without ever cutting a real command.
+    MAX_NEW_TOKENS = 120
+    AUTO = ("auto", "any", "multi")
 
-    def _once(self, audio: Any, lang: str | None, prompt: str | None, temperature: float) -> tuple[str, Any]:
-        segments, info = self.model.transcribe(
-            audio, language=lang, task="transcribe", beam_size=self.beam_size,
-            temperature=temperature or 0.0, initial_prompt=prompt or None, condition_on_previous_text=False,
-            without_timestamps=True, vad_filter=True, vad_parameters={"min_silence_duration_ms": 400},
-            no_speech_threshold=0.6, log_prob_threshold=-1.0)
+    def _options(self, prompt: str | None, temperature: float) -> dict[str, Any]:
+        return dict(task="transcribe", beam_size=self.beam_size, temperature=temperature or 0.0,
+                    initial_prompt=prompt or None, condition_on_previous_text=False, without_timestamps=True,
+                    no_speech_threshold=0.6, log_prob_threshold=-1.0, max_new_tokens=self.MAX_NEW_TOKENS)
+
+    @staticmethod
+    def _text(segments: Any) -> tuple[str, float]:
         parts, scores = [], []
         for seg in segments:
             # Whisper invents a polite sentence ("Thank you.") for noise; drop what it is unsure was speech.
@@ -109,43 +133,128 @@ class Engine:
                 continue
             parts.append(seg.text.strip())
             scores.append(getattr(seg, "avg_logprob", -1.0))
-        text = " ".join(p for p in parts if p).strip()
-        return text, {"info": info, "score": (sum(scores) / len(scores)) if scores else -9.9}
+        return " ".join(p for p in parts if p).strip(), (sum(scores) / len(scores)) if scores else -9.9
+
+    def _speech_only(self, audio: Any) -> Any:
+        """The recording without the silence before, between and after the words (Silero VAD, bundled)."""
+        try:
+            from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
+
+            chunks = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=400, speech_pad_ms=200))
+            if not chunks:
+                return audio[:0]
+            out = collect_chunks(audio, chunks)
+            if isinstance(out, tuple):  # faster-whisper >= 1.1 returns (chunks, metadata)
+                import numpy as np
+
+                out = np.concatenate(out[0]) if out[0] else audio[:0]
+            return out
+        except Exception:  # an older faster-whisper: transcribe() applies VAD itself below
+            return None
 
     def _run(self, audio: Any, language: str | None, prompt: str | None, temperature: float = 0.0) -> str:
+        return self.run(audio, language, prompt, temperature)["text"]
+
+    def run(self, audio: Any, language: str | None, prompt: str | None, temperature: float = 0.0) -> dict[str, Any]:
+        """Text, language and a timing breakdown for one recording.
+
+        23.16.0 (root cause of the slow Arabic and "English and Arabic" recognition, measured in
+        docs/release-23.16.0/VOICE_PERFORMANCE_REPORT.md): the encoder pass over the 30-second window is ~85 % of the
+        time on a CPU. With "English and Arabic", Faster-Whisper ran it once to detect the language and again to write
+        the text, and 23.15.0 added a third and fourth pass ("transcribe again as Arabic") whenever detection was
+        unsure. Now the encoder runs once: its output gives the language (only English or Arabic can win, so a short
+        Arabic command is no longer taken for French or Romanian) and the same output is used to write the text.
+        """
+        t0 = time.perf_counter()
         lang = language or self.language or None
-        auto = lang in ("auto", "any", "multi")
-        if auto:  # 23.13.0: English and Arabic: the model detects the language
-            lang = None
-        text, meta = self._once(audio, lang, prompt, temperature)
-        if not auto:
-            return text
-        # 23.15.0: with "English and Arabic", a short Arabic sentence was often detected as English and came back as
-        # English-sounding nonsense. When the detection was not confident, or the detected language is Arabic while
-        # the text has no Arabic letters, the same audio is transcribed again as Arabic and the clearer of the two
-        # is kept. Nothing is sent anywhere: both passes run on this PC.
-        info = meta["info"]
-        detected = str(getattr(info, "language", "") or "")
-        probability = float(getattr(info, "language_probability", 0.0) or 0.0)
-        has_arabic = bool(text and self.ARABIC.search(text))
-        if (detected == "ar" and not has_arabic) or (not has_arabic and probability < 0.75):
-            second, meta2 = self._once(audio, "ar", None, temperature)
-            if second and (not text or meta2["score"] >= meta["score"] - 0.15 or detected == "ar"):
-                log.info("auto language: kept the Arabic pass (detected %s at %.2f)", detected or "?", probability)
-                return second
-        return text
+        auto = lang in self.AUTO
+        timings: dict[str, int] = {}
+        speech = self._speech_only(audio)
+        vad_inside = speech is None
+        if speech is not None:
+            timings["vad_ms"] = int((time.perf_counter() - t0) * 1000)
+            if len(speech) < RATE * 0.2:
+                return {"text": "", "language": None if auto else lang, "timings": timings}
+            audio = speech
+        detected, probability = (None if auto else lang), 1.0
+        encoded = None
+        if auto or (not vad_inside and len(audio) <= RATE * 29):
+            try:
+                from faster_whisper.audio import pad_or_trim
+
+                t = time.perf_counter()
+                features = self.model.feature_extractor(audio)
+                encoded = self.model.encode(pad_or_trim(features))
+                timings["encode_ms"] = int((time.perf_counter() - t) * 1000)
+                if auto:
+                    t = time.perf_counter()
+                    probs = {tok.strip("<|>"): p for tok, p in self.model.model.detect_language(encoded)[0]}
+                    allowed = {k: probs.get(k, 0.0) for k in self.languages}
+                    detected = max(allowed, key=lambda k: allowed[k])
+                    total = sum(allowed.values()) or 1.0
+                    probability = round(allowed[detected] / total, 3)
+                    timings["language_ms"] = int((time.perf_counter() - t) * 1000)
+            except Exception as exc:  # internals of another faster-whisper version: the plain path below
+                log.info("single-pass encoding not available (%s); using transcribe()", type(exc).__name__)
+                encoded = None
+                if auto:
+                    detected = None
+        t = time.perf_counter()
+        opts = self._options(prompt, temperature)
+        if encoded is not None and len(audio) <= RATE * 29:
+            # the encoder output just computed is handed to transcribe() for its first (and only) window
+            original = self.model.encode
+            used = {"done": False}
+
+            def encode_once(features: Any) -> Any:
+                if not used["done"]:
+                    used["done"] = True
+                    return encoded
+                return original(features)
+
+            self.model.encode = encode_once
+            try:
+                segments, info = self.model.transcribe(audio, language=detected, vad_filter=False, **opts)
+                text, score = self._text(segments)
+            finally:
+                self.model.encode = original
+        else:
+            segments, info = self.model.transcribe(audio, language=detected, vad_filter=vad_inside,
+                                                   vad_parameters={"min_silence_duration_ms": 400} if vad_inside else None,
+                                                   **opts)
+            text, score = self._text(segments)
+            if detected is None:
+                detected = str(getattr(info, "language", "") or "") or None
+                probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        timings["decode_ms"] = int((time.perf_counter() - t) * 1000)
+        timings["total_ms"] = int((time.perf_counter() - t0) * 1000)
+        return {"text": text, "language": detected, "language_probability": probability, "score": round(score, 3),
+                "audio_seconds": round(len(audio) / RATE, 2), "timings": timings}
 
     def transcribe(self, audio: Any, language: str | None, prompt: str | None, temperature: float = 0.0) -> str:
+        return self.transcribe_full(audio, language, prompt, temperature)["text"]
+
+    def transcribe_full(self, audio: Any, language: str | None, prompt: str | None,
+                        temperature: float = 0.0) -> dict[str, Any]:
         if self.state != "ok":
             raise RuntimeError(self.error or "The speech model is still loading.")
         with self._lock:
-            return self._run(audio, language, prompt, temperature)
+            return self.run(audio, language, prompt, temperature)
 
     def health(self) -> dict[str, Any]:
         return {"status": self.state, "engine": ENGINE, "server_version": SERVER_VERSION,
                 "model": os.path.basename(os.path.normpath(self.model_ref)), "model_path": self.model_ref,
                 "device": self.device, "compute_type": self.compute_type, "language": self.language,
                 "loaded_in_seconds": self.loaded_in, "error": self.error, "pid": os.getpid(), **self.versions}
+
+
+def _tone(seconds: float) -> Any:
+    """A soft vowel-like sound for the warm-up (VAD treats pure silence as nothing to do)."""
+    import numpy as np
+
+    t = np.arange(int(RATE * seconds), dtype=np.float32) / RATE
+    wave_ = 0.2 * np.sin(2 * np.pi * 180 * t) + 0.1 * np.sin(2 * np.pi * 360 * t) + 0.05 * np.sin(2 * np.pi * 720 * t)
+    return (wave_ * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
 
 
 def _silence(seconds: float) -> Any:
@@ -250,15 +359,20 @@ class Handler(BaseHTTPRequestHandler):
         started = time.monotonic()
         try:
             samples = decode_audio(audio)
-            text = self.engine.transcribe(samples, fields.get("language") or None, fields.get("prompt") or None,
-                                          float(fields.get("temperature") or 0))
+            decoded_ms = int((time.monotonic() - started) * 1000)
+            result = self.engine.transcribe_full(samples, fields.get("language") or None, fields.get("prompt") or None,
+                                                 float(fields.get("temperature") or 0))
+            text = result["text"]
         except Exception as exc:
             log.error("transcription failed: %s\n%s", exc, traceback.format_exc())
             self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
             return
         ms = int((time.monotonic() - started) * 1000)
-        log.info("transcribed %.1fs of audio in %d ms", len(samples) / RATE, ms)
-        self._send(200, {"text": text, "duration_ms": ms, "engine": ENGINE})
+        log.info("transcribed %.1fs of audio in %d ms (%s, %s)", len(samples) / RATE, ms, result.get("language"),
+                 result.get("timings"))
+        self._send(200, {"text": text, "duration_ms": ms, "engine": ENGINE, "language": result.get("language"),
+                         "language_probability": result.get("language_probability"),
+                         "timings": {"read_audio_ms": decoded_ms, **(result.get("timings") or {})}})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -272,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--language", default="en")
     ap.add_argument("--beam-size", type=int, default=5)
+    ap.add_argument("--languages", default="ar,en", help="languages 'auto' chooses from (23.16.0)")
     ap.add_argument("--log", default="")
     args = ap.parse_args(argv)
 
@@ -292,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, handlers=handlers, format="%(asctime)s %(levelname)s %(message)s")
 
     engine = Engine(os.path.abspath(args.model), args.device, args.compute_type, args.threads, args.language,
-                    args.beam_size)
+                    args.beam_size, args.languages)
     Handler.engine = engine
     try:
         httpd = ThreadingHTTPServer((args.host, args.port), Handler)

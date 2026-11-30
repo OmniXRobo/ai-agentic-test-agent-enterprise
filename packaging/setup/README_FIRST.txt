@@ -1,14 +1,45 @@
-SkyGuard QA 23.15.0 - cumulative upgrade from SGQA-23.3.35 (TFS defects from every result, the Workflow Operator
-and voice in your language, on top of 23.14.1)
+SkyGuard QA 23.16.0 - cumulative upgrade from SGQA-23.3.35 (fast voice commands in English and Arabic, and one
+element engine for recording, playback and healing, on top of 23.15.1)
 ===============================================================================================
 
 WHAT THIS IS
   One upgrade that brings any installed SkyGuard QA from 23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1,
-  23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0
-  or 23.14.1 to 23.15.0, including every release in between. Any other version is refused and nothing is changed.
-  No internet. Windows 10 (1909 or later) or Windows 11.
+  23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0,
+  23.14.1, 23.15.0 or 23.15.1 to 23.16.0, including every release in between. Any other version is refused and nothing is
+  changed. No internet. Windows 10 (1909 or later) or Windows 11.
 
-  New in 23.15.0 (details: PATCH_CHANGELOG.md, cause: ROOT_CAUSE_ANALYSIS.md, how to use it: USER_GUIDE.md):
+  New in 23.16.0 (details: PATCH_CHANGELOG.md, measurements: VOICE_PERFORMANCE_REPORT.md and
+  BROWSER_AUTOMATION_TEST_REPORT.md, cause: ROOT_CAUSE_ANALYSIS.md, limits: KNOWN_LIMITATIONS.md):
+  - VOICE COMMANDS ANSWER FAST. "Open notifications", "افتح الإشعارات", "open scheduled runs": page names are matched
+    on this PC in milliseconds, from the application's own menu (every page, English and Arabic names), and the
+    local AI is never called for them. Arabic used to wait for up to four local AI calls; it no longer does.
+  - THE SPEECH MODEL WORKS ONCE PER COMMAND instead of two to four times ("English and Arabic" detected the
+    language, then transcribed, then transcribed again in Arabic). Measured on the same PC and model: Arabic
+    median 2.4 s -> 1.6 s (slowest 10 %: 3.6 s -> 1.8 s), English 2.2 s -> 1.6 s, with fewer recognition errors.
+  - A spoken command ends after 0.7 s of quiet (was 1.2 s); adjustable under Voice > Advanced: speed.
+  - When the recognizer garbles a page name, the voice popup asks "Did you mean ...?" with the pages as buttons,
+    instead of waiting on the AI.
+  - ONE ELEMENT ENGINE for Guided Browser Automation (recording and playback), self-healing, AI-Driven and Hybrid
+    automation, Discovery, the guided comparison recorder, the exported pytest files and the browser extension:
+    each recorded element keeps its role, name, label, row (business key), section and several independent
+    locators. A click on an icon is recorded on its button. When several elements look the same (three "Select"
+    buttons), the one in the recorded row is used; if they still cannot be told apart the step stops and NOTHING is
+    clicked. No screen position is ever used.
+  - Smaller download: the second copy of the OCR runtime in Manual_Install was removed (it is inside Setup.exe).
+    An OCR runtime already installed and identical is kept instead of unpacked again.
+  - Browser extension 1.6.0 (same extension ID): the same element engine.
+
+  New in 23.15.1 (details: previous-23.15.1/PATCH_CHANGELOG.md):
+  - "GENERATE TEST CASES WITH AI" ON THE TEST CASES PAGE WORKS WITH THE LOCAL MODEL. It stopped with "The
+    On-Premise AI did not return valid structured output" while AI Test Design worked for the same story. The Test
+    Cases page did not send the answer format to the AI server (AI Test Design always did); now it does, and an
+    almost-right answer is repaired instead of refused, case by case.
+  - FASTER, SAME QUALITY: the AI server enforces valid criterion ids and at least two steps per case, texts stay
+    short, and only the cases the quality rules flag are reviewed a second time.
+  - The browser companion answers a refused request cleanly on Windows.
+  - Everything from 23.15.0 and earlier is kept (no database change).
+
+  New in 23.15.0 (details: previous-23.15.0/PATCH_CHANGELOG.md):
   - CREATE TFS DEFECT WORKS FROM EVERY RESULT. Vulnerability Scanning, Execution History (a failed run and a run you
     stopped) and Performance Results (passed or failed) answered "Request validation failed"; they now open a
     preview and create the defect. The page sent the severity as a number and the API asked for text: that was the
@@ -64,7 +95,7 @@ WHAT THIS IS
 
   WHERE IS THE SKYGUARD QA FOLDER? (INSTALL_ARABIC_VOICE.cmd, GET_ARABIC_VOICE.ps1, INSTALL_SPEECH_MODEL.cmd)
     Paste this into the File Explorer address bar:  %LOCALAPPDATA%\Programs\AIAgenticTestAgent\app
-    If Setup made a side-by-side copy:              %LOCALAPPDATA%\SkyGuardQA\app-23.15.0
+    If Setup made a side-by-side copy:              %LOCALAPPDATA%\SkyGuardQA\app-23.16.0
     Or right-click the SkyGuard QA shortcut > Open file location.
 
   New in 23.13.3:
@@ -106,39 +137,40 @@ HOW TO INSTALL (5 minutes)
      and PAT.)
   4. Arabic voice: nothing to do if it already works (it is kept). If Setup reports it missing, run
      INSTALL_ARABIC_VOICE.cmd once with the zip from GET_ARABIC_VOICE.ps1 (see above).
-  5. Try the fixes: Execution History > a failed or stopped run > Create TFS Defect (the preview opens; press
-     "Approve and send to TFS now" to create the bug in one step), and Performance Results > Create TFS Defect.
-  6. The left menu entry AI Agent now reads Workflow Operator (same page). Teach a workflow once, then ask for it
-     by name and answer "yes" to the preview.
-  7. Voice: open the voice popup and press "Listen always" to speak one request after another. Speak Arabic and the
-     answer comes back in Arabic.
+  5. Try voice: say "open scheduled runs" or "افتح الإشعارات"; the page opens at once. Voice > Advanced
+     diagnostics shows where the time went (speech, recognition, matching).
+  6. Recordings made before 23.16.0 play back as before; record again to get the new element fingerprints.
 
   If your PC does not allow starting the .exe: open the folder Manual_Install and double-click APPLY_PATCH.cmd.
-  It does exactly the same upgrade, with the same checks, backup and automatic restore.
+  It does the same upgrade, with the same checks, backup and automatic restore. It does not repeat the OCR runtime
+  (that is inside the .exe): it upgrades any PC that already has an OCR runtime (installed by Setup from 23.9.0 on;
+  it is kept and checked), and on a PC without one it stops before changing anything and says so.
 
   Browser extension users: run UPDATE_EXTENSION.cmd from SkyGuard_Offline_Edge_Chrome_Agent_Extension.zip
-  (extension 1.5.0), then press Reload on the SkyGuard card of edge://extensions. The extension keeps its ID, so
+  (extension 1.6.0), then press Reload on the SkyGuard card of edge://extensions. The extension keeps its ID, so
   nothing has to be paired or allowed again.
 
 YOUR DATA
   Backed up before anything changes (patch-backups folder in your installation). Never deleted. If any step fails,
-  the previous version is restored automatically. To undo later: patch-tools\23.15.0\ROLLBACK_PATCH.cmd.
+  the previous version is restored automatically. To undo later: patch-tools\23.16.0\ROLLBACK_PATCH.cmd.
   The Arabic voice, the speech models and the voice settings are not touched; Setup verifies they are unchanged.
 
 IN THIS FOLDER
   SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe   the installer (wizard; unattended: /S /APP="<folder>")
   INSTALLATION_GUIDE.md          step by step, unattended install, protected folders, rollback, troubleshooting
-  PATCH_CHANGELOG.md             what is new in 23.15.0
-  USER_GUIDE.md                  Create TFS Defect from any result, the Workflow Operator and voice step by step
+  PATCH_CHANGELOG.md             what is new in 23.16.0
+  VOICE_PERFORMANCE_REPORT.md    voice speed and accuracy, 23.14.1 / 23.15.1 against 23.16.0, measured
+  BROWSER_AUTOMATION_TEST_REPORT.md  the element engine on the hard-components test site, measured
+  USER_GUIDE.md                  fast voice commands and the element engine, step by step
   COMPATIBILITY_MATRIX.md        Fuse, ActiveMQ, ZAP, SMTP, browser and Windows versions: tested or not
   DEPENDENCY_INVENTORY.md        what each feature needs, all offline
   ROOT_CAUSE_ANALYSIS.md         what was found and changed, and why
-  RELEASE_INCLUSION_MANIFEST.md  every release included (23.4.0 to 23.15.0) and what each one added
+  RELEASE_INCLUSION_MANIFEST.md  every release included (23.4.0 to 23.16.0) and what each one added
   SECURITY_REPORT.md             security checks, controls and residual risks
   sbom.cdx.json                  software bill of materials (CycloneDX 1.5)
   TEST_REPORT.md, test-results\  what was tested, passed, failed, skipped or not executed
   KNOWN_LIMITATIONS.md           what was not verified, and why
   FINAL_RELEASE_REPORT.md        summary of the release
   SOURCE_ARCHITECTURE_AUDIT.md   where each part is, and the release number
-  Manual_Install\                the same upgrade without the .exe
+  Manual_Install\                the same upgrade without the .exe (the OCR runtime is only in the .exe)
   SHA256SUMS.txt                 SHA-256 of every file here (certutil -hashfile <file> SHA256)

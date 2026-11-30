@@ -287,17 +287,24 @@ export async function sendCommand(text, source = "typed") {
     let r;
     inFlight += 1;
     try {
-      r = await api("/api/voice/commands", { method: "POST", body: { text, source, conversation_id: conversationId, page: pageContext() } });
+      const timings = source === "speech" && lastCapture && Date.now() - lastCapture.at < 15000 ? { ...lastCapture } : null;
+      if (timings) delete timings.at;
+      lastCapture = null;
+      const sentAt = performance.now();
+      r = await api("/api/voice/commands", { method: "POST", body: { text, source, conversation_id: conversationId, page: pageContext(), ...(timings ? { timings } : {}) } });
+      voice.lastTimings = { ...(timings || {}), command_ms: performance.now() - sentAt, server: r.timings || null };
     } finally { inFlight -= 1; }
     if (r.command_id) { answered.add(r.command_id); if (answered.size > 200) answered.delete(answered.values().next().value); }
     voice.pending = r.context?.pending || null;
     const line = replyLine(r);
-    voice.log.push({ who: "agent", text: line, kind: r.status });
+    voice.log.push({ who: "agent", text: line, kind: r.status, choices: Array.isArray(r.choices) ? r.choices : null });
     if (r.navigate && r.verify && r.status === "completed") {
       // Acknowledge, open the page, and only then treat it as done: a page that fails to load is reported.
       speak(line);
       setStatus("executing");
+      const navAt = performance.now();
       const res = await go(r.navigate);
+      if (voice.lastTimings) voice.lastTimings.navigate_ms = performance.now() - navAt;
       if (res?.ok) final = "completed";
       else {
         const what = r.verify.label || "The page";
@@ -461,7 +468,10 @@ function listenBrowser(s) {
 
 const TARGET_RATE = 16000;
 const SPEECH_RMS = 0.02;
-const SILENCE_MS = 1200;
+const SILENCE_MS = 1200; // before 23.16.0; now Voice settings "end_silence_ms" (default 700 ms)
+const endSilence = (s) => Math.max(300, Math.min(3000, Number(s?.end_silence_ms) || 700));
+// 23.16.0: what the browser measured for the last spoken command (sent with it, for advanced diagnostics only)
+let lastCapture = null;
 
 /**
  * Record one utterance from an open microphone stream and turn it into text with the local recognizer.
@@ -498,8 +508,9 @@ async function captureAndTranscribe(stream, s, { maxMs, noSpeechMs, quietStatus 
   const sink = ctx.createGain();
   sink.gain.value = 0; // the processor must be connected to run; nothing is played back
   const chunks = [];
-  let spoke = false, quietSince = 0, cancelled = false, unplugged = false;
+  let spoke = false, quietSince = 0, cancelled = false, unplugged = false, speechAt = 0;
   const started = performance.now();
+  const silenceMs = endSilence(s);
   const track = stream.getAudioTracks()[0];
   const audio = await new Promise((resolve) => {
     let finished = false;
@@ -522,8 +533,8 @@ async function captureAndTranscribe(stream, s, { maxMs, noSpeechMs, quietStatus 
       if (spoke || rms > SPEECH_RMS) chunks.push(new Float32Array(data));
       else { chunks.length = 0; chunks.push(new Float32Array(data)); } // keep a little lead-in before speech starts
       emit();
-      if (rms > SPEECH_RMS) { spoke = true; quietSince = 0; } else if (spoke && !quietSince) quietSince = t;
-      if ((spoke && quietSince && t - quietSince > SILENCE_MS) || t - started > maxMs || (!spoke && noSpeechMs && t - started > noSpeechMs)) finish();
+      if (rms > SPEECH_RMS) { if (!spoke) speechAt = t; spoke = true; quietSince = 0; } else if (spoke && !quietSince) quietSince = t;
+      if ((spoke && quietSince && t - quietSince > silenceMs) || t - started > maxMs || (!spoke && noSpeechMs && t - started > noSpeechMs)) finish();
     };
     active = { stop: finish, cancel: () => { cancelled = true; finish(); } };
     source.connect(node);
@@ -537,12 +548,17 @@ async function captureAndTranscribe(stream, s, { maxMs, noSpeechMs, quietStatus 
   if (!quietStatus) micTone(false, s);
   if (cancelled || !spoke) { if (!quietStatus) setStatus("idle"); return ""; }
   setStatus("transcribing");
+  const endedAt = performance.now();
   const wav = encodeWav(downsample(audio, rate));
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 25000);
   try {
+    const sentAt = performance.now();
     const r = await api("/api/voice/transcribe", { method: "POST", rawBody: wav, contentType: "audio/wav", signal: abort.signal });
     voice.lastHeard = r.text || "";
+    lastCapture = { at: Date.now(), speech_ms: (quietSince || endedAt) - (speechAt || started),
+      end_of_speech_ms: quietSince ? endedAt - quietSince : 0, transcribe_ms: performance.now() - sentAt,
+      stt_server_ms: Number(r.timings?.stt_ms) || 0, encode_wav_ms: sentAt - endedAt };
     return r.text || "";
   } catch (err) {
     if (err.name === "AbortError") throw new Error("Speech recognition took too long. Try a shorter command.");

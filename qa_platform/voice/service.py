@@ -69,8 +69,63 @@ from .offline_stt import OfflineRecognizer
 from . import fw_service
 from .fw_service import FasterWhisperService
 from .tts import SystemVoice
+from . import fast_router
 
 log = get_logger("voice")
+
+
+class _Meter:
+    """23.16.0: how many local AI calls a voice command made, and how long they took (per request thread)."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def start(self) -> "_Meter":
+        self._local.calls, self._local.ms = 0, 0.0
+        return self
+
+    @property
+    def calls(self) -> int:
+        return int(getattr(self._local, "calls", 0))
+
+    @property
+    def ms(self) -> float:
+        return float(getattr(self._local, "ms", 0.0))
+
+    def call(self) -> Any:
+        meter = self
+
+        class _Ctx:
+            def __enter__(self) -> None:
+                self.t = time.perf_counter()
+
+            def __exit__(self, *exc: Any) -> None:
+                meter._local.calls = meter.calls + 1
+                meter._local.ms = meter.ms + (time.perf_counter() - self.t) * 1000
+
+        return _Ctx()
+
+
+class _PerfLog:
+    """The last voice commands' timings, for Voice settings > Advanced diagnostics (kept in memory only)."""
+
+    def __init__(self, size: int = 100) -> None:
+        self.size = size
+        self.rows: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+
+    def add(self, row: dict[str, Any]) -> None:
+        with self.lock:
+            self.rows.append(row)
+            del self.rows[:-self.size]
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return list(self.rows)
+
+
+_LLM_METER = _Meter()
+_PERF = _PerfLog()
 
 
 def _silence_wav(seconds: float = 0.5) -> bytes:
@@ -272,7 +327,20 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         return cfg
 
     def transcribe(self, audio: bytes, content_type: str = "audio/wav") -> str:
+        return self.transcribe_full(audio, content_type)["text"]
+
+    def _stt_client(self, timeout: float) -> httpx.Client:
+        """23.16.0: one kept-alive connection to the local speech server instead of a new one per command."""
+        client = getattr(self, "_stt_http", None)
+        if client is None or client.is_closed:
+            client = httpx.Client(timeout=timeout, trust_env=False, transport=self.transport)
+            self._stt_http = client
+        return client
+
+    def transcribe_full(self, audio: bytes, content_type: str = "audio/wav") -> dict[str, Any]:
+        """Text of a recording, with the timing breakdown of the speech server (23.16.0)."""
         cfg = self.config()
+        started = time.perf_counter()
         if not audio:
             raise QAError("VOICE_NO_AUDIO", "No audio was received.", status=422)
         if cfg.get("stt_engine") == "builtin":
@@ -280,36 +348,48 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
             if not text:
                 raise QAError("VOICE_NOTHING_HEARD", "No speech was recognized. Try again a little closer to the "
                                                      "microphone.", status=422)
-            return text
+            return {"text": text, "timings": {"stt_ms": round((time.perf_counter() - started) * 1000)},
+                    "engine": "builtin"}
         if cfg.get("stt_engine") != "local":
             raise QAError("VOICE_STT_NOT_LOCAL", "Speech recognition is not set to the local speech server.", status=409)
-        if cfg.get("stt_api") == fw_service.API:
+        fw = cfg.get("stt_api") == fw_service.API
+        if fw:
             url = self.fw.ensure_ready(timeout=float(cfg.get("stt_timeout_seconds") or 90))
         else:
             url = (cfg.get("stt_url") or "").rstrip("/")
         if not url:
             raise QAError("VOICE_STT_NOT_CONFIGURED", "No local speech recognition server URL is set in Voice settings.",
                           status=409)
+        ready_ms = (time.perf_counter() - started) * 1000
         path, data = self._stt_request(cfg)
+        timeout = float(cfg.get("stt_timeout_seconds") or 60)
         try:
-            with httpx.Client(timeout=float(cfg.get("stt_timeout_seconds") or 60), trust_env=False,
-                              transport=self.transport) as c:
-                resp = c.post(url + path, data=data, files={"file": ("speech.wav", audio, content_type)})
+            resp = self._stt_client(timeout).post(url + path, data=data, files={"file": ("speech.wav", audio, content_type)},
+                                                  timeout=timeout)
         except httpx.HTTPError as exc:
+            if fw:
+                self.fw.forget_ready()
             raise QAError("VOICE_STT_UNREACHABLE", f"The speech recognition server at {url} is not reachable.",
                           status=502, details=type(exc).__name__) from exc
         if resp.status_code != 200:
+            if fw:
+                self.fw.forget_ready()
             raise QAError("VOICE_STT_FAILED", f"The speech recognition server returned HTTP {resp.status_code}.",
                           status=502, details=resp.text[:300])
         try:
-            text = str(resp.json().get("text") or "").strip()
-        except ValueError as exc:
+            body = resp.json()
+            text = str(body.get("text") or "").strip()
+        except (ValueError, AttributeError) as exc:
             raise QAError("VOICE_STT_INVALID", "The speech recognition server did not return JSON.", status=502) from exc
         text = re.sub(r"\[(BLANK_AUDIO|MUSIC|NOISE)\]|\((?:silence|music)\)", "", text, flags=re.I).strip()
         if not text:
             raise QAError("VOICE_NOTHING_HEARD", "No speech was recognized. Try again a little closer to the microphone.",
                           status=422)
-        return text
+        timings = {"ready_check_ms": round(ready_ms, 1), "stt_ms": round((time.perf_counter() - started) * 1000)}
+        if isinstance(body.get("timings"), dict):
+            timings.update({f"whisper_{k}": v for k, v in body["timings"].items() if isinstance(v, (int, float))})
+        return {"text": text, "timings": timings, "language": body.get("language"),
+                "language_probability": body.get("language_probability"), "engine": body.get("engine") or "local"}
 
     def vocabulary_prompt(self, cfg: dict[str, Any]) -> str:
         """A short hint so Whisper spells the wake name and the application's words the way the commands expect."""
@@ -378,6 +458,40 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
             return "NOT_CONFIGURED", "Not set up", "Set the speech server URL."
         status, detail = self._try_recording(url, cfg, 5)
         return status, "Local server" if status == "PASS" else "Check", detail
+
+    def performance(self) -> dict[str, Any]:
+        """23.16.0: the last commands' timings (newest last), medians per level, and CPU / memory of this application
+        and of the speech server. Advanced diagnostics only; nothing here is shown in the normal voice screens."""
+        import statistics
+
+        rows = _PERF.snapshot()
+        summary: dict[str, Any] = {}
+        for level in (1, 2, 3):
+            r = [x for x in rows if x.get("level") == level]
+            if r:
+                summary[f"level_{level}"] = {"commands": len(r), "median_server_ms": round(statistics.median(x["server_ms"] for x in r), 1),
+                                             "ai_calls": sum(int(x.get("llm_calls") or 0) for x in r)}
+        resources: dict[str, Any] = {}
+        try:
+            import psutil
+
+            me = psutil.Process()
+            resources["app"] = {"cpu_percent": me.cpu_percent(interval=0.1), "memory_mb": round(me.memory_info().rss / 2**20)}
+            health = (self.fw.status().get("health") or {}) if self.config().get("stt_api") == fw_service.API else {}
+            if health.get("pid"):
+                w = psutil.Process(int(health["pid"]))
+                resources["speech_server"] = {"cpu_percent": w.cpu_percent(interval=0.1),
+                                              "memory_mb": round(w.memory_info().rss / 2**20)}
+            resources["system"] = {"cpu_percent": psutil.cpu_percent(interval=None), "cpus": psutil.cpu_count(),
+                                   "memory_percent": psutil.virtual_memory().percent}
+        except Exception as exc:  # noqa: BLE001 - diagnostics never fail the page
+            resources["error"] = type(exc).__name__
+        cfg = self.config()
+        return {"commands": rows, "summary": summary, "resources": resources,
+                "speech": {"engine": cfg.get("stt_engine"), "api": cfg.get("stt_api"), "language": cfg.get("language"),
+                           "model": cfg.get("fw_model"), "beam_size": cfg.get("fw_beam_size"),
+                           "threads": cfg.get("fw_threads"), "device": cfg.get("fw_device"),
+                           "end_silence_ms": cfg.get("end_silence_ms"), "fast_commands": cfg.get("fast_commands", True)}}
 
     def diagnostics(self) -> dict[str, Any]:
         cfg = self.config()
@@ -523,7 +637,8 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
             def chat(self, messages: list[dict[str, str]], *, max_tokens: int = 200, json_mode: bool = False) -> str:
                 if not ai.config().get("base_url"):
                     raise RuntimeError("no local AI configured")
-                return ai.chat(messages, max_tokens=max_tokens, timeout=60)
+                with _LLM_METER.call():
+                    return ai.chat(messages, max_tokens=max_tokens, timeout=60)
 
         return _Gateway()
 
@@ -543,40 +658,151 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         out = (out or "").strip()
         return out if out and has_arabic(out) and len(out) < 1200 else None
 
+    def wake_names(self) -> tuple[str, ...]:
+        cfg = self.config()
+        return tuple(n for n in dict.fromkeys((cfg.get("agent_command_name") or "", cfg.get("agent_display_name") or "",
+                                               "Captain")) if n)
+
     def handle(self, text: str, *, conversation_id: str, source: str = "typed",
-               page: dict[str, Any] | None = None) -> dict[str, Any]:
-        from skyguard_agent.translate import has_arabic, to_english
+               page: dict[str, Any] | None = None, client_timings: dict[str, Any] | None = None) -> dict[str, Any]:
+        """23.16.0 Hybrid Fast Voice Command Engine. Level 1/2 (fast_router.py): navigation in English, Arabic or both,
+        matched locally in milliseconds; the local AI is never called for it. Level 3: everything else, as before
+        (rules first, then the local AI). Every reply carries a timing breakdown (shown under advanced diagnostics)."""
+        from skyguard_agent.translate import has_arabic
 
-        if not has_arabic(text or ""):
-            return self._handle(text, conversation_id=conversation_id, source=source, page=page)
-        from skyguard_agent.translate import by_words
+        started = time.perf_counter()
+        meter = _LLM_METER.start()
+        arabic = has_arabic(text or "")
+        spoken = self.strip_wake_name(text or "") or (text or "")
+        t = time.perf_counter()
+        fast = self._fast_route(spoken) if self._fast_allowed(conversation_id) else None
+        match_ms = (time.perf_counter() - t) * 1000
+        if fast is not None:
+            reply = self._fast_reply(fast, spoken, text, conversation_id=conversation_id, source=source, page=page,
+                                     arabic=arabic)
+            level = fast.level
+        elif not arabic:
+            reply = self._handle(text, conversation_id=conversation_id, source=source, page=page)
+            level = 1 if reply.get("via") == "rules" else 3
+        else:
+            reply = self._handle_arabic(text, spoken, conversation_id=conversation_id, source=source, page=page)
+            level = 1 if reply.get("via") == "rules" else 3
+        total_ms = (time.perf_counter() - started) * 1000
+        timings = {"match_ms": round(match_ms, 2), "llm_calls": meter.calls, "llm_ms": round(meter.ms),
+                   "level": level, "server_ms": round(total_ms, 1), "fast": fast.as_dict() if fast else None}
+        for k, v in (client_timings or {}).items():  # measured in the browser: capture, end of speech, transcription
+            if isinstance(v, (int, float)) and re.fullmatch(r"[a-z_]{2,30}", str(k)):
+                timings[f"client_{k}"] = round(float(v), 1)
+        reply["timings"] = timings
+        _PERF.add({"at": now_iso(), "text": privacy.redact(text or "")[:120], "command": reply.get("command"),
+                   "status": reply.get("status"), "language": "ar" if arabic else "en", **timings})
+        log.info(f"voice command level {level}: {round(total_ms)} ms, {meter.calls} AI call(s) "
+                 f"({round(meter.ms)} ms), match {match_ms:.1f} ms")
+        return reply
 
-        spoken = self.strip_wake_name(text or "") or text
+    def _fast_route(self, spoken: str) -> Any:
+        """Level 1/2 match, unless the fixed English rules already know the sentence as something more specific than
+        opening a page ("show failed tests", "show inactive test plans", "show failed broker tests" opens a page on a
+        tab): the rules answer those in milliseconds too, and as in earlier releases."""
+        from skyguard_agent.translate import has_arabic
+
+        fast = fast_router.route(spoken, self.wake_names())
+        if fast is None or fast.kind == "go_back" or has_arabic(spoken):
+            return fast
+        try:
+            rule = intents.parse(spoken)
+        except Exception:  # noqa: BLE001 - the fast match stands
+            return fast
+        if rule is None or rule.command == "unclear":
+            return fast
+        if rule.command == "open_page" and not rule.params.get("query") and fast.kind == "open_page":
+            return fast  # the page from the menu (also pages the rules did not list, such as "Scheduled Runs")
+        return None
+
+    def _fast_allowed(self, conversation_id: str) -> bool:
+        """Level 1/2 navigation is skipped while the agent waits for an answer (a page name may be that answer) and
+        while a browser recording runs ("open the calendar" then acts in the recorded browser)."""
+        if self.config().get("fast_commands", True) is False:
+            return False
+        conv = self._conv(conversation_id)
+        pending = conv.pending if conv.pending and time.monotonic() - conv.pending["at"] < PENDING_SECONDS else None
+        if pending and pending.get("kind") == "input":
+            return False
+        try:
+            return not self._active_recording(conv)
+        except Exception:  # noqa: BLE001 - no recording service attached (tests)
+            return True
+
+    def _fast_reply(self, fast: Any, spoken: str, heard: str, *, conversation_id: str, source: str,
+                    page: dict[str, Any] | None, arabic: bool) -> dict[str, Any]:
+        """Run a level 1/2 match through the normal checks (permissions, history, duplicate protection)."""
+        if fast.kind == "ask":
+            labels_ = [lb for _r, lb, _s in fast.choices]
+            question = ("Did you mean " + (", ".join(labels_[:-1]) + " or " + labels_[-1] if len(labels_) > 1 else labels_[0])
+                        + "? Say the page name, or press one.")
+            intent = Intent("unclear", {"question": question}, via="fast")
+        elif fast.kind == "go_back":
+            intent = Intent("go_back", {}, via="fast")
+        else:
+            intent = Intent("open_page", {"route": fast.route}, via="fast")
+        reply = self._handle(spoken, conversation_id=conversation_id, source=source, page=page, intent=intent)
+        if fast.kind == "ask":
+            reply["choices"] = [{"route": r, "label": lb, "say": f"open {lb}"} for r, lb, _s in fast.choices]
+        if arabic:
+            reply["heard"] = heard
+            reply["understood"] = spoken
+            reply["language"] = "ar"
+            say = self._arabic_line(fast, reply)
+            reply["say_en"] = reply.get("say")
+            reply["say"] = say
+            reply["speak"] = say
+        return reply
+
+    @staticmethod
+    def _arabic_line(fast: Any, reply: dict[str, Any]) -> str:
+        """A fixed Arabic sentence for a navigation reply (no translation by the local AI, so no wait)."""
+        status = str(reply.get("status"))
+        if fast.kind == "ask":
+            names = [fast_router.arabic_label(r) or lb for r, lb, _s in fast.choices]
+            return "تقصد " + " أو ".join(names) + "؟ قل اسم الصفحة أو اضغط عليها."
+        if status not in ("completed", "accepted"):
+            return ARABIC_STATUS.get(status, ARABIC_STATUS["failed"])
+        if fast.kind == "go_back":
+            return "حاضر، رجعت للصفحة السابقة."
+        name = fast_router.arabic_label(fast.route or "") or intents.PAGE_LABELS.get(fast.route or "", "")
+        return f"حاضر، فتحت {name}."
+
+    def _handle_arabic(self, text: str, spoken: str, *, conversation_id: str, source: str,
+                       page: dict[str, Any] | None) -> dict[str, Any]:
+        """Level 3 for Arabic: not navigation, so the sentence is translated (word list first, the local AI only
+        when the word list cannot), run as the English command, and the reply is said in Arabic."""
+        from skyguard_agent.translate import by_words, to_english
+
         english, _ = to_english(spoken, self._ai_chat())
         reply = self._handle(english, conversation_id=conversation_id, source=source, page=page)
-        # 23.15.0: the local AI's English sometimes misses the page the person named ("إفتاء الإشارات" -> "open the
-        # signals"); the built-in word list, with its fuzzy matching of misheard Arabic, is tried before the command
-        # is called unsupported, so a known page or command is still opened instead of "this operation is not
-        # supported".
+        # 23.15.0: the local AI's English sometimes misses the page the person named; the built-in word list is tried
+        # before the command is called unsupported. 23.16.0: without asking the local AI a second time.
         if reply.get("status") in ("unsupported", "unclear"):
             words = by_words(spoken)
             if words and words.lower() != (english or "").lower():
-                second = self._handle(words, conversation_id=conversation_id, source=source, page=page)
+                second = self._handle(words, conversation_id=conversation_id, source=source, page=page, allow_ai=False)
                 if second.get("status") not in ("unsupported", "unclear"):
                     reply, english = second, words
         reply["heard"] = text
         reply["understood"] = english
-        arabic = self.to_arabic(reply.get("say") or "")
+        reply["language"] = "ar"
+        # 23.16.0: a short status reply (page opened, done, failed, needs confirmation ...) is said with a fixed Arabic
+        # line; only a reply that carries real content (an analysis, a list, a question) is translated by the AI.
+        say = str(reply.get("say") or "")
+        simple = reply.get("command") in REPEATABLE or reply.get("status") in ("unsupported", "failed") or len(say) < 60
+        arabic = None if simple else self.to_arabic(say)
         if arabic:
             reply["say_en"] = reply.get("say")
             reply["say"] = arabic
             reply["speak"] = arabic
-            reply["language"] = "ar"
         else:
-            # The local AI is not running: the details stay on screen in English, and a short Arabic line is spoken
-            # so that an Arabic command is still answered in Arabic.
+            # The details stay on screen in English, and a short Arabic line is spoken.
             reply["speak"] = ARABIC_STATUS.get(str(reply.get("status")), ARABIC_STATUS["completed"])
-            reply["language"] = "ar"
         return reply
 
     def interpret(self, text: str) -> dict[str, Any]:
@@ -588,10 +814,21 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         if not heard:
             raise QAError("VALIDATION_FAILED", "Say or type a command.", status=422)
         arabic = has_arabic(heard)
-        english = to_english(self.strip_wake_name(heard) or heard)[0] if arabic else self.strip_wake_name(heard)
-        intent = intents.parse(english)
+        spoken = self.strip_wake_name(heard) or heard
+        fast = self._fast_route(spoken)  # 23.16.0: the same levels as a spoken command
+        english = to_english(spoken)[0] if arabic else spoken
+        if fast is not None and fast.kind in ("open_page", "go_back"):
+            intent = Intent(fast.kind, {"route": fast.route} if fast.route else {}, via="fast")
+        else:
+            intent = intents.parse(english)
         out: dict[str, Any] = {"heard": privacy.redact(heard), "arabic": arabic, "english": privacy.redact(english),
-                               "executed": False, "understood": intent is not None and intent.command != "unclear"}
+                               "executed": False, "understood": intent is not None and intent.command != "unclear",
+                               "level": (fast.level if fast is not None and fast.kind != "ask" else 1 if intent else 3),
+                               "uses_local_ai": intent is None, "fast": fast.as_dict() if fast else None}
+        if fast is not None and fast.kind == "ask":
+            out["result"] = "Would ask which page you mean: " + ", ".join(lb for _r, lb, _s in fast.choices) + "."
+            out["understood"] = False
+            return out
         if intent is None:
             out["result"] = ("The fixed rules do not cover this sentence. When you say it, the agent asks the local AI to "
                              "choose one of the registered commands, or asks you to say it again.")
@@ -610,7 +847,9 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         return out
 
     def _handle(self, text: str, *, conversation_id: str, source: str = "typed",
-                page: dict[str, Any] | None = None) -> dict[str, Any]:
+                page: dict[str, Any] | None = None, intent: Intent | None = None,
+                allow_ai: bool = True) -> dict[str, Any]:
+        given = intent
         text = self.strip_wake_name(text or "")
         if not text:
             raise QAError("VALIDATION_FAILED", "Say or type a command.", status=422)
@@ -636,7 +875,7 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
             self._purge_transcripts()
             base = {"conversation_id": conversation_id, "command_id": command_id}
             self.agent.emit(names.VOICE_COMMAND_RECEIVED, f'Voice command received: "{privacy.redact(text)}"', details=base)
-            intent = self._understand(text, conv)
+            intent = given if given is not None else self._understand(text, conv, allow_ai=allow_ai)
             if intent and isinstance(intent.params.get("name"), str):
                 intent.params["name"] = original_case(text, intent.params["name"])  # "Checkout Regression", as said
             outcome = self._dispatch(conv, intent, text)
@@ -704,7 +943,7 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
 
     # ---- intent analysis -----------------------------------------------------------------------
 
-    def _understand(self, text: str, conv: Conversation) -> Intent | None:
+    def _understand(self, text: str, conv: Conversation, allow_ai: bool = True) -> Intent | None:
         intent = intents.parse(text)
         pending = conv.pending if conv.pending and time.monotonic() - conv.pending["at"] < PENDING_SECONDS else None
         if pending and pending["kind"] == "input" and (intent is None or intent.command in ("open_page",)):
@@ -731,7 +970,7 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
             spoken = intents.browser_action(intents.normalize(text))
             if spoken:
                 return spoken
-        if intent is None:
+        if intent is None and allow_ai:
             intent = self._ai_intent(text)
         return intent
 
@@ -739,7 +978,8 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         if not self.ai.config()["base_url"]:
             return None
         try:
-            r = self.ai.complete_json(AI_SYSTEM, f"Request: {text}", AIVoiceIntent, max_tokens=300)
+            with _LLM_METER.call():
+                r = self.ai.complete_json(AI_SYSTEM, f"Request: {text}", AIVoiceIntent, max_tokens=300)
         except QAError as exc:
             log.info(f"AI intent analysis unavailable: {exc.message}")
             return None

@@ -78,6 +78,28 @@ PAGES: list[tuple[str, str, tuple[str, ...]]] = [
                                         "email configuration")),
     ("analytics", "Analytics", ("analytics", "quality analytics", "trends")),
 ]
+
+
+def _add_menu_pages() -> None:
+    """23.16.0: every page of the navigation menu (web/js/app.js) can be opened by voice, named by its menu title.
+
+    The list above only adds more ways of saying a page; a route the menu has and the list lacks (Scheduled Runs,
+    Browser Manager, Live Dashboard ...) is added with its title, so the voice commands follow the menu."""
+    from .nav_registry import EXTRA_EN, menu, spoken_title
+
+    known = {route: i for i, (route, _l, _a) in enumerate(PAGES)}
+    for route, title, _group in menu():
+        names = tuple(dict.fromkeys(n for n in (spoken_title(title), *EXTRA_EN.get(route, ())) if n))
+        if route in known:
+            i = known[route]
+            r, label, aliases = PAGES[i]
+            PAGES[i] = (r, label, tuple(dict.fromkeys((*aliases, *names))))
+        else:
+            known[route] = len(PAGES)
+            PAGES.append((route, title, names))
+
+
+_add_menu_pages()
 PAGE_LABELS = {route: label for route, label, _ in PAGES}
 
 _UNITS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
