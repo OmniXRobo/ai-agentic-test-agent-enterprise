@@ -20,6 +20,8 @@ class FakeAzureDevOps:
         self.suites = {7: [{"id": 70, "name": "Sprint 4 Plan", "suiteType": "staticTestSuite"},
                            {"id": 8, "name": "Checkout", "suiteType": "staticTestSuite", "parentSuite": {"id": 70}}]}
         self.suite_members: dict[int, list[int]] = {}
+        self.suite_add_requests: list[list[int]] = []
+        self.refuse_suite_ids: set[int] = set()  # test cases this server refuses to add to a suite
         self.suite_cases: list[int] = []
         self.project = project
         self.bug_type = bug_type
@@ -332,18 +334,33 @@ class FakeAzureDevOps:
                 members[:] = [x for x in members if x != i]
             return httpx.Response(204)
         m = re.match(rf"{re.escape(proj)}/_apis/testplan/plans/(\d+)/suites/(\d+)/testcase$", path, re.I)
-        if m and request.method == "POST":
+        if m and request.method == "GET" and not self.legacy_test_api:
+            return httpx.Response(200, json={"value": [{"workItem": {"id": i, "name": self.items.get(i, {}).get("System.Title")}}
+                                                       for i in self.suite_members.get(int(m.group(2)), [])]})
+        if m and request.method == "POST" and not self.legacy_test_api:
             ids = [w["workItem"]["id"] for w in json.loads(request.content)]
-            self.suite_members.setdefault(int(m.group(2)), []).extend(ids)
-            self.suite_cases = ids
-            return httpx.Response(200, json={"value": []})
+            return self._add_members(int(m.group(2)), ids)
+        m = re.match(rf"{re.escape(proj)}/_apis/test/plans/(\d+)/suites/(\d+)/testcases$", path, re.I)
+        if m and request.method == "GET" and self.legacy_test_api:
+            return httpx.Response(200, json={"value": [{"testCase": {"id": str(i)}}
+                                                       for i in self.suite_members.get(int(m.group(2)), [])]})
         m = re.match(rf"{re.escape(proj)}/_apis/test/plans/(\d+)/suites/(\d+)/testcases/([\d,]+)$", path, re.I)
         if m and request.method == "POST":
             ids = [int(x) for x in m.group(3).split(",")]
-            self.suite_members.setdefault(int(m.group(2)), []).extend(ids)
-            self.suite_cases = ids
-            return httpx.Response(200, json={"value": []})
+            return self._add_members(int(m.group(2)), ids)
         return None
+
+    def _add_members(self, suite_id: int, ids: list[int]) -> httpx.Response:
+        """Like TFS: the whole request is refused (404) when one id is not a test case it can find."""
+        self.suite_add_requests.append(list(ids))
+        for i in ids:
+            if i in self.refuse_suite_ids or self.items.get(i, {}).get("System.WorkItemType") != "Test Case":
+                return httpx.Response(404, json={"message": f"Test case with id {i} does not exist.",
+                                                 "typeKey": "TestObjectNotFoundException"})
+        members = self.suite_members.setdefault(suite_id, [])
+        members.extend(i for i in ids if i not in members)
+        self.suite_cases = ids
+        return httpx.Response(200, json={"value": []})
 
     @staticmethod
     def _match(query, i, f):

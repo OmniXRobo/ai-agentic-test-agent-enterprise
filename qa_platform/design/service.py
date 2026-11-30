@@ -515,12 +515,14 @@ class DesignService:
                 for c in created:
                     if c["suite_id"]:
                         by_suite.setdefault(c["suite_id"], []).append(c["id"])
+                not_added = []
                 for target, ids in by_suite.items():
                     act.progress(96, f"Adding {len(ids)} test cases to suite {target}")
-                    self.tfs.add_to_suite(plan_id, target, ids)
+                    not_added += self.tfs.add_to_suite(plan_id, target, ids)["failed"]  # 23.16.1: one bad id no longer fails all
             act.complete(f"Published {len(created)} test cases to TFS"
                          + (f" in test plan #{plan_id}" if plan_id else ""), created=[c["id"] for c in created])
         out = {"created": created, "plan_id": plan_id, "suite_id": suite_id,
+               "not_added": not_added if plan_id else [],
                "plan": plan, "suites": [{"name": n, "id": i} for n, i in suites.items()]}
         result.setdefault("published", []).append({"at": now_iso(), **out})
         self._save(run_id, sid, result)
