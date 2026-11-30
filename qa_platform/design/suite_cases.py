@@ -1432,7 +1432,7 @@ class SuiteCaseService:
         if not ids:
             return {"added": [], "already": [], "failed": []}
         act.progress(None, f"Adding {len(set(ids))} test cases to the suite")
-        out = self.tfs.add_to_suite(plan_id, suite_id, ids)
+        out = self.tfs.add_to_suite(plan_id, suite_id, ids) or {"added": list(ids), "already": [], "failed": []}
 
         def mark(result: dict[str, Any]) -> None:
             ok = set(result["added"]) | set(result["already"])
@@ -1468,7 +1468,8 @@ class SuiteCaseService:
                 case["suite_error"] = reason["message"]
                 still.append({**reason, "story_id": sid, "ref": ref})
         if replacements:
-            again = self.tfs.add_to_suite(plan_id, suite_id, replacements)
+            again = self.tfs.add_to_suite(plan_id, suite_id, replacements) or {"added": replacements, "already": [],
+                                                                                "failed": []}
             mark(again)
             out["added"].extend(again["added"])
             out["already"].extend(again["already"])
