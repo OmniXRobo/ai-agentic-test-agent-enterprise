@@ -91,6 +91,23 @@ RELATION_NAMES = {
 USER_NAMESPACE = "tfs-user"  # 23.13.0: personal PATs, one per account and mode, in the OS credential store
 PERSONAL_TTL = 30.0  # 23.14.1: seconds a person's PAT / project lookup is reused (cleared at once on any change)
 POOL_MAX = 24  # 23.14.1: open TFS clients kept (one per server, project and PAT)
+SUITE_ADD_BATCH = 50  # 23.16.1: test cases per "add to suite" request (the legacy API puts the ids in the URL)
+_CONNECTION_ERRORS = ("TFS_UNREACHABLE", "TFS_TIMEOUT", "TFS_AUTH_FAILED", "TFS_HTTP_ERROR", "TFS_TLS_FAILED")
+
+
+def suite_member_id(entry: dict[str, Any]) -> int | None:
+    """Test case id of one suite member: Test Plans API {workItem: {id}}, legacy Test API {testCase: {id}}."""
+    for key in ("workItem", "testCase"):
+        ref = entry.get(key)
+        if isinstance(ref, dict) and ref.get("id") is not None:
+            try:
+                return int(ref["id"])
+            except (TypeError, ValueError):
+                return None
+    try:
+        return int(entry["id"]) if entry.get("id") is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 class _Flight:
@@ -961,9 +978,51 @@ class TfsService:
         self.invalidate()
         return simplify(created)
 
-    def add_to_suite(self, plan_id: int, suite_id: int, ids: list[int]) -> None:
-        self._with_client(lambda c: c.add_test_cases_to_suite(plan_id, suite_id, ids))
+    def add_to_suite(self, plan_id: int, suite_id: int, ids: list[int]) -> dict[str, Any]:
+        """Add test cases to a static suite. 23.16.1: one bad id no longer fails the whole request. Ids are added once
+        (a reused test case can be chosen by several generated cases), test cases already in the suite are left out,
+        and when TFS refuses a batch each test case is added on its own, so the others still reach the suite.
+        Returns {"added": [...], "already": [...], "failed": [{"id", "error_code", "message"}]}."""
+        wanted = list(dict.fromkeys(int(i) for i in ids))
+        out: dict[str, Any] = {"added": [], "already": [], "failed": []}
+        if not wanted:
+            return out
+        try:
+            present = {i for i in (suite_member_id(t) for t in
+                                   self._with_client(lambda c: c.suite_test_cases(plan_id, suite_id))) if i}
+        except QAError as exc:
+            if exc.error_code in _CONNECTION_ERRORS:
+                raise
+            present = set()
+        out["already"] = [i for i in wanted if i in present]
+        todo = [i for i in wanted if i not in present]
+
+        def add(chunk: list[int]) -> None:
+            self._with_client(lambda c: c.add_test_cases_to_suite(plan_id, suite_id, chunk))
+            out["added"].extend(chunk)
+
+        for start in range(0, len(todo), SUITE_ADD_BATCH):
+            chunk = todo[start:start + SUITE_ADD_BATCH]
+            try:
+                add(chunk)
+                continue
+            except QAError as exc:
+                if exc.error_code in _CONNECTION_ERRORS:
+                    raise
+                if len(chunk) == 1:
+                    out["failed"].append({"id": chunk[0], "error_code": exc.error_code, "message": exc.message})
+                    continue
+                log.warning(f"TFS refused adding {len(chunk)} test cases to suite {suite_id} at once "
+                            f"({exc.message}); adding them one by one")
+            for i in chunk:
+                try:
+                    add([i])
+                except QAError as exc:
+                    if exc.error_code in _CONNECTION_ERRORS:
+                        raise
+                    out["failed"].append({"id": i, "error_code": exc.error_code, "message": exc.message})
         self.invalidate()
+        return out
 
     def update(self, item_id: int, values: dict[str, Any]) -> dict[str, Any]:
         current = self.detail(item_id)

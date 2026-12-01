@@ -282,6 +282,8 @@ def suite_run(run_id: str, rt: Runtime = Depends(runtime)) -> dict[str, Any]:
     if run is None:
         raise QAError("RUN_NOT_FOUND", f"Run {run_id} does not exist.", status=404, run_id=run_id)
     result = None
+    if run_id in _publishing:  # 23.16.1: generated, and its cases are being created in TFS now
+        return {"ok": True, "status": "RUNNING", "result": None}
     if run["status"] != "RUNNING":
         try:
             result = rt.design.cases.get(run_id)
@@ -308,6 +310,9 @@ class SuitePublishIn(BaseModel):
 def publish_suite_run(run_id: str, body: SuitePublishIn, rt: Runtime = Depends(runtime)) -> dict[str, Any]:
     if not any(body.selection.values()):
         raise QAError("NOTHING_SELECTED", "Select at least one test case.")
+    if run_id in _publishing:
+        raise QAError("PUBLISH_IN_PROGRESS", "These test cases are being created in TFS already. "
+                      "Wait for it to finish, then refresh.", status=409)
     return {"ok": True, **rt.design.cases.publish(run_id, body.selection, body.reuse)}
 
 

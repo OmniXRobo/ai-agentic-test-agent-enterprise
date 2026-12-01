@@ -137,6 +137,10 @@ class AzureDevOpsClient:
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60),
         )
         self.closed = False
+        # 23.16.1: which test management API this server answered: None = not known yet, False = Test Plans API
+        # (testplan), True = only the legacy Test API (test). A 404 from the known API is then a real "not found"
+        # (e.g. a test case TFS cannot find), not a reason to try the other API.
+        self.legacy_test_api: bool | None = None
 
     def close(self) -> None:
         self.closed = True
@@ -194,8 +198,10 @@ class AzureDevOpsClient:
             raise QAError("TFS_FORBIDDEN", "Access denied: the PAT lacks the required scope or permission.",
                           status=403, details=_server_message(resp))
         if resp.status_code == 404:
-            raise QAError("TFS_NOT_FOUND", "Not found on the TFS server.", status=404,
-                          details=_server_message(resp))
+            # 23.16.1: TFS's own reason (e.g. "Test case 4711 does not exist") is part of the message, not only details
+            reason = _server_message(resp)
+            raise QAError("TFS_NOT_FOUND", f"Not found on the TFS server: {reason}" if reason
+                          else "Not found on the TFS server.", status=404, details=reason)
         if resp.status_code == 429:
             raise QAError("TFS_RATE_LIMITED", "The TFS server is throttling requests.", status=429,
                           details=resp.headers.get("retry-after"))
@@ -416,25 +422,35 @@ class AzureDevOpsClient:
         self.request("DELETE", f"_apis/wit/workitems/{int(item_id)}", project_scoped=False)
 
     def suite_test_cases(self, plan_id: int, suite_id: int) -> list[dict[str, Any]]:
-        try:
-            return self.request("GET", f"_apis/testplan/Plans/{int(plan_id)}/Suites/{int(suite_id)}/TestCase").get("value", [])
-        except QAError as exc:
-            if exc.error_code != "TFS_NOT_FOUND":
-                raise
-            return self.request("GET", f"_apis/test/plans/{int(plan_id)}/suites/{int(suite_id)}/testcases",
-                                api_version="5.0").get("value", [])
+        if not self.legacy_test_api:
+            try:
+                out = self.request("GET", f"_apis/testplan/Plans/{int(plan_id)}/Suites/{int(suite_id)}/TestCase").get("value", [])
+                self.legacy_test_api = False
+                return out
+            except QAError as exc:
+                if exc.error_code != "TFS_NOT_FOUND" or self.legacy_test_api is False:
+                    raise
+        out = self.request("GET", f"_apis/test/plans/{int(plan_id)}/suites/{int(suite_id)}/testcases",
+                           api_version="5.0").get("value", [])
+        self.legacy_test_api = True
+        return out
 
 
     def add_test_cases_to_suite(self, plan_id: int, suite_id: int, ids: list[int]) -> Any:
-        try:
-            return self.request("POST", f"_apis/testplan/Plans/{int(plan_id)}/Suites/{int(suite_id)}/TestCase",
-                                json=[{"workItem": {"id": int(i)}} for i in ids])
-        except QAError as exc:
-            if exc.error_code != "TFS_NOT_FOUND":
-                raise
-            joined = ",".join(str(int(i)) for i in ids)
-            return self.request("POST", f"_apis/test/Plans/{int(plan_id)}/suites/{int(suite_id)}/testcases/{joined}",
-                                api_version="5.0")
+        if not self.legacy_test_api:
+            try:
+                out = self.request("POST", f"_apis/testplan/Plans/{int(plan_id)}/Suites/{int(suite_id)}/TestCase",
+                                   json=[{"workItem": {"id": int(i)}} for i in ids])
+                self.legacy_test_api = False
+                return out
+            except QAError as exc:
+                # 23.16.1: on a server known to have the Test Plans API, its 404 names a test case it cannot find;
+                # trying the legacy API then only hid that reason behind another "not found"
+                if exc.error_code != "TFS_NOT_FOUND" or self.legacy_test_api is False:
+                    raise
+        joined = ",".join(str(int(i)) for i in ids)
+        return self.request("POST", f"_apis/test/Plans/{int(plan_id)}/suites/{int(suite_id)}/testcases/{joined}",
+                            api_version="5.0")
 
 
     # ---- 23.3.21: test runs and outcomes -----------------------------------------------------

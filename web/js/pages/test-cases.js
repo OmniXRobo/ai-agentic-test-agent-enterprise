@@ -42,13 +42,17 @@ function matrixHtml(story) {
 function caseHtml(story, tc, typeName) {
   const sid = story.story.id;
   const issues = story.validation.per_case[tc.ref] || [];
-  const dups = story.validation.duplicates.filter((d) => d.ref === tc.ref && d.kind === "existing");
+  // 23.16.1: the closest existing test case is proposed for reuse (was: the last one listed)
+  const dups = story.validation.duplicates.filter((d) => d.ref === tc.ref && d.kind === "existing")
+    .sort((a, b) => (b.similarity || 0) - (a.similarity || 0));
+  const pending = tc.published_id && tc.in_suite === false; // created in TFS, not in the suite yet
   const texts = Object.fromEntries(story.criteria.map((c) => [c.id, c.text]));
   return `<details class="tc" open>
-    <summary><label><input type="checkbox" class="sel" data-story="${sid}" value="${esc(tc.ref)}" ${tc.published_id || issues.some((i) => i.level === "error") ? "" : "checked"} ${tc.published_id ? "disabled" : ""}></label>
+    <summary><label><input type="checkbox" class="sel" data-story="${sid}" value="${esc(tc.ref)}" ${(tc.published_id && !pending) || (!tc.published_id && issues.some((i) => i.level === "error")) ? "" : "checked"} ${tc.published_id && !pending ? "disabled" : ""}></label>
       <strong>${esc(tc.ref)}</strong> ${esc(tc.title)}
       <span class="tag type">${esc(typeName)}</span> <span class="tag">US${esc(sid)}</span>
       ${tc.published_id ? `<a class="pill PASS" href="#/test-cases?id=${tc.published_id}">TFS #${tc.published_id}</a>` : ""}
+      ${pending ? `<span class="pill FAIL" title="${esc(tc.suite_error || "")}">not in the suite yet</span>` : ""}
       ${tc.edited ? '<span class="pill WAITING">edited</span>' : ""}
       <span class="muted">P${tc.priority} · ${esc(tc.risk)} risk · ${esc(tc.scenario)} · ${esc(tc.automation)}</span></summary>
     <p><strong>Title:</strong> ${esc(tc.title)}<br><strong>User Story:</strong> US${esc(sid)}<br>
@@ -65,7 +69,7 @@ function caseHtml(story, tc, typeName) {
     ${issues.length ? `<p>${issues.map((i) => `<span class="pill ${i.level === "error" ? "FAIL" : i.level === "warning" ? "WARN" : "WAITING"}" title="${esc(i.rule)}">${esc(i.message)}</span>`).join(" ")}</p>` : ""}
     <div class="row">
       ${dups.length && !tc.published_id ? `<label class="row" style="gap:6px">On publish <select class="reuse" data-key="${sid}:${esc(tc.ref)}">
-        <option value="">Create a new test case</option>${dups.map((d) => `<option value="${d.duplicate_of}" selected>Reuse existing #${d.duplicate_of}</option>`).join("")}</select></label>` : ""}
+        <option value="">Create a new test case</option>${dups.map((d, i) => `<option value="${d.duplicate_of}" ${i === 0 ? "selected" : ""}>Reuse existing #${d.duplicate_of}</option>`).join("")}</select></label>` : ""}
       ${tc.published_id ? "" : `<button class="btn" type="button" data-edit="${sid}|${esc(tc.ref)}">Edit</button>`}
     </div>
   </details>`;
@@ -139,6 +143,12 @@ function runBox(view, runId) {
   return box;
 }
 
+function notAdded(list) {
+  if (!list?.length) return "";
+  return `<p class="pill WARN">${list.length} not added to the suite</p><p>${list.map((f) => `${esc(f.ref || "")} #${f.id}: ${esc(f.message)}`).join("<br>")}</p>
+    <p class="muted">They are created in TFS. Click Create again to add them once the cause is fixed.</p>`;
+}
+
 async function showResult(view, runId) {
   const box = runBox(view, runId);
   let body;
@@ -164,7 +174,7 @@ async function showResult(view, runId) {
   const m = r.meta || {};
   const ap = r.auto_publish;
   const pubBanner = !ap ? "" : ap.error ? `<p class="pill FAIL">Not created in TFS</p><p>${esc(ap.error)} Check the cases and click Create.</p>`
-    : `<p class="pill PASS">Created in TFS</p><p>${ap.created} new and ${ap.reused} existing test cases added to the suite${ap.held ? `; ${ap.held} with errors wait for your review (fix them with Edit, then Create)` : ""}.</p>`;
+    : `<p class="pill PASS">Created in TFS</p><p>${ap.created} new and ${ap.reused} existing test cases added to the suite${ap.held ? `; ${ap.held} with errors wait for your review (fix them with Edit, then Create)` : ""}.</p>${notAdded(ap.not_added)}`;
   box.innerHTML = `<div class="card" style="margin-top:12px"><div class="row"><h3 style="margin:0"><span class="tag type">${esc(r.suite.testing_type_name)}</span> suite "${esc(r.suite.name)}"</h3><span class="spacer"></span>
       <label class="row" style="gap:6px"><input type="checkbox" data-sel-all checked> Select all</label>
       <button class="btn primary" data-publish>Create selected test cases in this suite</button></div>
@@ -190,7 +200,8 @@ async function showResult(view, runId) {
     e.target.textContent = "Creating in TFS…";
     try {
       const p = await api(`/api/design/suite-runs/${encodeURIComponent(runId)}/publish`, { method: "POST", body: { selection, reuse } });
-      toast(`${p.created.filter((c) => c.action === "created").length} created, ${p.created.filter((c) => c.action === "reused").length} reused in suite "${p.suite}"`, "success");
+      toast(`${p.created.filter((c) => c.action === "created").length} created, ${p.created.filter((c) => c.action === "reused").length} reused in suite "${p.suite}"`
+        + (p.not_added?.length ? `; ${p.not_added.length} could not be added to the suite: ${p.not_added[0].message}` : ""), p.not_added?.length ? "warning" : "success");
       await showResult(view, runId);
       list.mount(view.querySelector("#tcList"));
     } catch (err) {

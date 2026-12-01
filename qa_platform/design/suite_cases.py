@@ -21,6 +21,7 @@ import hashlib
 import html
 import json
 import re
+import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
@@ -41,6 +42,7 @@ from ..automation.generator import parse_tfs_steps
 from .service import DesignService, html_to_text, linked_criteria, steps_xml
 
 log = get_logger("design.suite_cases")
+_publish_locks: dict[str, threading.Lock] = {}  # 23.16.1: one "create in TFS" per run at a time
 
 AGENT_VERSION = "suite-aware-test-case-design/1.4"
 
@@ -1294,6 +1296,8 @@ class SuiteCaseService:
                         if d.get("kind") == "existing"}
             for case in story["test_cases"]:
                 if case.get("published_id"):
+                    if case.get("in_suite") is False:  # 23.16.1: created earlier but not in the suite yet
+                        selection.setdefault(sid, []).append(case["ref"])
                     continue
                 if any(i["level"] == "error" for i in per_case.get(case["ref"], [])):
                     held += 1
@@ -1312,71 +1316,170 @@ class SuiteCaseService:
                 raise
             result = self.get(run_id)
         result["auto_publish"] = {"at": now_iso(), "created": sum(1 for c in out["created"] if c["action"] == "created"),
-                                  "reused": sum(1 for c in out["created"] if c["action"] == "reused"), "held": held}
+                                  "reused": sum(1 for c in out["created"] if c["action"] == "reused"), "held": held,
+                                  "not_added": out.get("not_added") or []}
         self._save(result)
         return out
 
     def publish(self, run_id: str, selection: dict[str, list[str]], reuse: dict[str, int] | None = None) -> dict[str, Any]:
         """selection: {story_id: [refs]}; reuse: {"<story_id>:<ref>": existing TFS test case id} links an existing
-        test case to the suite and criteria instead of creating a duplicate."""
+        test case to the suite and criteria instead of creating a duplicate.
+
+        23.16.1: one request per run at a time; each created test case is saved to the run as soon as TFS answers (a
+        later failure can no longer make a retry create it again); a reused test case TFS cannot add to the suite (it
+        was deleted, or belongs to another project) is replaced by a new test case; and a test case TFS refuses no
+        longer stops the others from reaching the suite."""
+        lock = _publish_locks.setdefault(run_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise QAError("PUBLISH_IN_PROGRESS", "These test cases are being created in TFS already. "
+                          "Wait for it to finish, then refresh.", status=409)
+        try:
+            return self._publish(run_id, selection, reuse or {})
+        finally:
+            lock.release()
+
+    def _publish(self, run_id: str, selection: dict[str, list[str]], reuse: dict[str, int]) -> dict[str, Any]:
         result = self.get(run_id)
         if result.get("error") and not any(st["test_cases"] for st in result.get("stories", [])):
             raise QAError("GENERATION_INCOMPLETE", "This generation failed; nothing to publish.", status=409)
-        reuse = reuse or {}
         suite = result["suite"]
         plan_id = int(result["plan_id"])
+        suite_id = int(suite["id"])
         tc_type = self.tfs.default_type("testcase")
         meta = result.get("meta") or {}
         created: list[dict[str, Any]] = []
-        with self.design.suite.activity(f"Publishing test cases to suite '{suite['name']}'", run_id=run_id) as act:
-            for story in result["stories"]:
-                sid = str(story["story"]["id"])
-                refs = set(selection.get(sid) or [])
-                if not refs:
-                    continue
-                story_url = self.tfs.work_item_url(int(sid))
-                for case in story["test_cases"]:
-                    if case["ref"] not in refs:
-                        continue
-                    if case.get("published_id"):
-                        created.append({"story_id": sid, "ref": case["ref"], "id": case["published_id"],
-                                        "title": case["title"], "action": "already published"})
-                        continue
-                    reuse_id = reuse.get(f"{sid}:{case['ref']}")
-                    if reuse_id:
-                        tc_id, action = int(reuse_id), "reused"
-                    else:
-                        act.progress(None, f"Creating {case['ref']}: {case['title']}")
-                        values = {
-                            "title": case["title"], "priority": case["priority"],
-                            "iteration_path": story["story"].get("iteration"), "area_path": story["story"].get("area_path"),
-                            "tags": case_tags(suite["testing_type_name"], sid, case["ac_ids"]),
-                            "Microsoft.VSTS.TCM.Steps": steps_xml([models.TestStep(**s) for s in case["steps"]]),
-                            "description": case_summary_html(case, story["story"], story["criteria"], suite, meta),
-                        }
-                        # 23.3.13: the test data also on the Test Data tab when the test case type has one.
-                        tab = tab_values(self.tfs, tc_type, rows_from_lines(case.get("test_data") or [], case["title"]),
-                                         f"US{sid}-{case['ref']}")
+        entry: dict[tuple[str, str], dict[str, Any]] = {}
+        stories = {str(st["story"]["id"]): st for st in result["stories"]}
 
-                        def create(v: dict[str, Any]) -> dict[str, Any]:
-                            patch, _skipped = self.tfs.build_patch(tc_type, v)
-                            patch.append({"op": "add", "path": "/relations/-",
-                                          "value": {"rel": "Microsoft.VSTS.Common.TestedBy-Reverse", "url": story_url}})
-                            return self.tfs.create_raw(tc_type, patch)
-                        made, _left_out = write_with_fallback(create, {**values, **tab}, list(tab))
-                        tc_id, action = int(made["id"]), "created"
-                    case["published_id"] = tc_id
-                    self._trace_case(sid, story["criteria"], case, suite, plan_id, tc_id, run_id)
-                    created.append({"story_id": sid, "ref": case["ref"], "id": tc_id, "title": case["title"],
-                                    "action": action, "ac_ids": case["ac_ids"]})
-            ids = [c["id"] for c in created if c["action"] in ("created", "reused")]
-            if ids:
-                self.tfs.add_to_suite(plan_id, int(suite["id"]), ids)
-            act.complete(f"Published {sum(1 for c in created if c['action'] == 'created')} new and "
-                         f"{sum(1 for c in created if c['action'] == 'reused')} reused test cases to suite '{suite['name']}'")
-        result.setdefault("published", []).append({"at": now_iso(), "items": created})
+        def create_case(story: dict[str, Any], case: dict[str, Any]) -> int:
+            sid = str(story["story"]["id"])
+            values = {
+                "title": case["title"], "priority": case["priority"],
+                "iteration_path": story["story"].get("iteration"), "area_path": story["story"].get("area_path"),
+                "tags": case_tags(suite["testing_type_name"], sid, case["ac_ids"]),
+                "Microsoft.VSTS.TCM.Steps": steps_xml([models.TestStep(**s) for s in case["steps"]]),
+                "description": case_summary_html(case, story["story"], story["criteria"], suite, meta),
+            }
+            # 23.3.13: the test data also on the Test Data tab when the test case type has one.
+            tab = tab_values(self.tfs, tc_type, rows_from_lines(case.get("test_data") or [], case["title"]),
+                             f"US{sid}-{case['ref']}")
+            story_url = self.tfs.work_item_url(int(sid))
+
+            def create(v: dict[str, Any]) -> dict[str, Any]:
+                patch, _skipped = self.tfs.build_patch(tc_type, v)
+                patch.append({"op": "add", "path": "/relations/-",
+                              "value": {"rel": "Microsoft.VSTS.Common.TestedBy-Reverse", "url": story_url}})
+                return self.tfs.create_raw(tc_type, patch)
+            made, _left_out = write_with_fallback(create, {**values, **tab}, list(tab))
+            return int(made["id"])
+
+        with self.design.suite.activity(f"Publishing test cases to suite '{suite['name']}'", run_id=run_id) as act:
+            try:
+                for sid, story in stories.items():
+                    refs = set(selection.get(sid) or [])
+                    for case in story["test_cases"]:
+                        if case["ref"] not in refs:
+                            continue
+                        if case.get("published_id"):
+                            item = {"story_id": sid, "ref": case["ref"], "id": case["published_id"],
+                                    "title": case["title"], "action": "already published"}
+                            created.append(item)
+                            if case.get("in_suite") is False:  # created by an earlier try that did not reach the suite
+                                entry[(sid, case["ref"])] = item
+                            continue
+                        reuse_id = reuse.get(f"{sid}:{case['ref']}")
+                        if reuse_id:
+                            tc_id, action = int(reuse_id), "reused"
+                        else:
+                            act.progress(None, f"Creating {case['ref']}: {case['title']}")
+                            tc_id, action = create_case(story, case), "created"
+                        case["published_id"] = tc_id
+                        case["in_suite"] = False
+                        case.pop("suite_error", None)
+                        self._trace_case(sid, story["criteria"], case, suite, plan_id, tc_id, run_id)
+                        item = {"story_id": sid, "ref": case["ref"], "id": tc_id, "title": case["title"],
+                                "action": action, "ac_ids": case["ac_ids"]}
+                        created.append(item)
+                        entry[(sid, case["ref"])] = item
+                        if action == "created":
+                            self._save(result)  # created in TFS: never created a second time by a retry
+                added = self._add_to_suite(plan_id, suite, run_id, created, stories, entry, create_case, act)
+            finally:
+                self._save(result)
+            not_added = added["failed"]
+            new = sum(1 for c in created if c["action"] == "created")
+            reused = sum(1 for c in created if c["action"] == "reused")
+            act.complete(f"Published {new} new and {reused} reused test cases to suite '{suite['name']}'"
+                         + (f"; {len(not_added)} could not be added to the suite" if not_added else ""))
+        result.setdefault("published", []).append({"at": now_iso(), "items": created, "not_added": not_added})
         self._save(result)
-        return {"created": created, "plan_id": plan_id, "suite_id": suite["id"], "suite": suite["name"]}
+        if not_added and not any(c["action"] in ("created", "reused") and c["id"] not in {f["id"] for f in not_added}
+                                 for c in created):
+            first = not_added[0]
+            raise QAError("SUITE_ADD_FAILED", f"TFS did not add the test cases to suite '{suite['name']}': "
+                          f"{first['message']}", status=502, details={"not_added": not_added})
+        return {"created": created, "not_added": not_added, "plan_id": plan_id, "suite_id": suite["id"],
+                "suite": suite["name"]}
+
+    def _add_to_suite(self, plan_id: int, suite: dict[str, Any], run_id: str, created: list[dict[str, Any]],
+                      stories: dict[str, dict[str, Any]], entry: dict[tuple[str, str], dict[str, Any]],
+                      create_case: Any, act: Any) -> dict[str, Any]:
+        """Add the created and reused test cases to the suite. A reused test case TFS refuses is replaced by a new
+        test case made from the generated case (it was deleted, or is not in this project); a refused new test case
+        is reported with TFS's reason and marked on the case."""
+        suite_id = int(suite["id"])
+        ids = [i["id"] for i in entry.values()]
+        if not ids:
+            return {"added": [], "already": [], "failed": []}
+        act.progress(None, f"Adding {len(set(ids))} test cases to the suite")
+        out = self.tfs.add_to_suite(plan_id, suite_id, ids) or {"added": list(ids), "already": [], "failed": []}
+
+        def mark(result: dict[str, Any]) -> None:
+            ok = set(result["added"]) | set(result["already"])
+            for (sid, ref), item in entry.items():
+                if item["id"] in ok:
+                    case = next(c for c in stories[sid]["test_cases"] if c["ref"] == ref)
+                    case["in_suite"] = True
+                    case.pop("suite_error", None)
+        mark(out)
+        failed = {f["id"]: f for f in out["failed"]}
+        if not failed:
+            return out
+        replacements: list[int] = []
+        still: list[dict[str, Any]] = []
+        for (sid, ref), item in entry.items():
+            if item["id"] not in failed:
+                continue
+            story = stories[sid]
+            case = next(c for c in story["test_cases"] if c["ref"] == ref)
+            reason = failed[item["id"]]
+            if item["action"] == "reused":
+                log.warning(f"Existing test case #{item['id']} could not be added to suite {suite_id} "
+                            f"({reason['message']}); creating a new test case for {ref}")
+                self.db.execute("DELETE FROM ac_trace WHERE project = ? AND user_story_id = ? AND tfs_test_case_id = ?"
+                                " AND run_id = ?", (self.project(), sid, int(item["id"]), run_id))
+                act.progress(None, f"#{item['id']} cannot be reused ({reason['message']}); creating {ref}")
+                tc_id = create_case(story, case)
+                item.update({"id": tc_id, "action": "created", "replaced": item["id"]})
+                case["published_id"] = tc_id
+                self._trace_case(sid, story["criteria"], case, suite, plan_id, tc_id, run_id)
+                replacements.append(tc_id)
+            else:
+                case["suite_error"] = reason["message"]
+                still.append({**reason, "story_id": sid, "ref": ref})
+        if replacements:
+            again = self.tfs.add_to_suite(plan_id, suite_id, replacements) or {"added": replacements, "already": [],
+                                                                                "failed": []}
+            mark(again)
+            out["added"].extend(again["added"])
+            out["already"].extend(again["already"])
+            for f in again["failed"]:
+                item = next(i for i in entry.values() if i["id"] == f["id"])
+                case = next(c for c in stories[item["story_id"]]["test_cases"] if c["ref"] == item["ref"])
+                case["suite_error"] = f["message"]
+                still.append({**f, "story_id": item["story_id"], "ref": item["ref"]})
+        out["failed"] = still
+        return out
 
     def _trace_case(self, story_id: str, criteria: list[dict[str, Any]], case: dict[str, Any], suite: dict[str, Any],
                     plan_id: int, tc_id: int, run_id: str) -> None:

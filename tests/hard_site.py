@@ -30,7 +30,8 @@ body{font-family:sans-serif;margin:12px} section{border:1px solid #ccc;margin:6p
 <script>
 const B = new URLSearchParams(location.search).get('v') === 'b';
 const rid = p => p + '-' + Math.random().toString(36).slice(2, 8) + Math.floor(Math.random() * 10);  // hash-like, as frameworks write them
-const ev = n => fetch('/ev?n=' + encodeURIComponent(n));
+// the time the page saw the action: two requests sent together can reach the server in either order
+const ev = n => fetch('/ev?n=' + encodeURIComponent(n) + '&t=' + (performance.timeOrigin + performance.now()));
 function el(tag, props, ...kids) {
   const e = document.createElement(tag);
   e.id = rid('x'); e.className = rid('css');
@@ -137,7 +138,7 @@ OUTER = r"""<!doctype html><html><body><p>Card payment</p>
 INNER = r"""<!doctype html><html><body><script>
 const rid = p => p + '-' + Math.random().toString(36).slice(2, 8) + Math.floor(Math.random() * 10);  // hash-like, as frameworks write them
 const b = document.createElement('button'); b.id = rid('b'); b.className = rid('css'); b.textContent = 'Confirm payment';
-b.addEventListener('click', () => fetch('/ev?n=pay'));
+b.addEventListener('click', () => fetch('/ev?n=pay&t=' + (performance.timeOrigin + performance.now())));
 document.body.append(b);
 </script></body></html>"""
 
@@ -145,17 +146,32 @@ PAGES = {"/main.html": MAIN, "/outer.html": OUTER, "/inner.html": INNER}
 
 
 class HardSite:
-    """The site on 127.0.0.1 with the list of events the application received."""
+    """The site on 127.0.0.1 with the list of events the application received, in the order the page saw them."""
+
+    def record(self, name: str, t: float) -> None:
+        # a field's change (on blur) and the click that caused the blur are sent at the same moment; the server
+        # threads can receive them in either order, so the page's own time decides the order
+        with self._lock:
+            if len(self._times) != len(self.events):  # the list was cleared by a test
+                self._times = [0.0] * len(self.events)
+            i = len(self.events)
+            while i and self._times[i - 1] > t:
+                i -= 1
+            self.events.insert(i, name)
+            self._times.insert(i, t)
 
     def __init__(self) -> None:
         self.events: list[str] = []
+        self._times: list[float] = []
+        self._lock = threading.Lock()
         site = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 u = urlparse(self.path)
                 if u.path == "/ev":
-                    site.events.append(parse_qs(u.query).get("n", [""])[0])
+                    q = parse_qs(u.query)
+                    site.record(q.get("n", [""])[0], float(q.get("t", ["0"])[0] or 0))
                     body, ctype = b"ok", "text/plain"
                 elif u.path in PAGES:
                     body, ctype = PAGES[u.path].encode("utf-8"), "text/html; charset=utf-8"

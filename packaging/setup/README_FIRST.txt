@@ -1,15 +1,29 @@
-SkyGuard QA 23.16.0 - cumulative upgrade from SGQA-23.3.35 (fast voice commands in English and Arabic, and one
-element engine for recording, playback and healing, on top of 23.15.1)
+SkyGuard QA 23.16.1 - cumulative upgrade from SGQA-23.3.35 (many generated test cases created in a TFS suite at
+once, on top of 23.16.0: fast voice commands and one element engine)
 ===============================================================================================
 
 WHAT THIS IS
   One upgrade that brings any installed SkyGuard QA from 23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1,
   23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0,
-  23.14.1, 23.15.0 or 23.15.1 to 23.16.0, including every release in between. Any other version is refused and nothing is
+  23.14.1, 23.15.0, 23.15.1 or 23.16.0 to 23.16.1, including every release in between. Any other version is refused and nothing is
   changed. No internet. Windows 10 (1909 or later) or Windows 11.
 
-  New in 23.16.0 (details: PATCH_CHANGELOG.md, measurements: VOICE_PERFORMANCE_REPORT.md and
-  BROWSER_AUTOMATION_TEST_REPORT.md, cause: ROOT_CAUSE_ANALYSIS.md, limits: KNOWN_LIMITATIONS.md):
+  New in 23.16.1 (details: PATCH_CHANGELOG.md, cause: ROOT_CAUSE_ANALYSIS.md, limits: KNOWN_LIMITATIONS.md):
+  - "CREATE SELECTED TEST CASES IN THIS SUITE" WORKS WITH SELECT ALL. Test Cases page: with many generated test
+    cases selected it stopped with "Not found on the TFS server." while one test case at a time worked. All the
+    selected cases went to TFS in one request, including the cases set to "Reuse existing #..."; when TFS could not
+    find one of those test cases it refused the whole request. Now:
+    * a reused test case TFS cannot find (deleted, or in another project) is replaced by a new test case,
+    * the other test cases reach the suite even when TFS refuses one; that one is listed with TFS's own reason
+      and marked "not in the suite yet", and Create adds it later without creating it again,
+    * each test case is recorded the moment TFS creates it, so a retry never creates duplicates,
+    * the closest existing test case is proposed for reuse (was the last one listed), and each one is sent once,
+    * Create waits while "Create in TFS when done" is still working on the same cases (no double create).
+  - Every "Not found on the TFS server" message now says what TFS could not find.
+  - Everything from 23.16.0 and earlier is kept (no database change).
+
+  New in 23.16.0 (details: previous-23.16.0/PATCH_CHANGELOG.md, measurements:
+  previous-23.16.0/VOICE_PERFORMANCE_REPORT.md and previous-23.16.0/BROWSER_AUTOMATION_TEST_REPORT.md):
   - VOICE COMMANDS ANSWER FAST. "Open notifications", "افتح الإشعارات", "open scheduled runs": page names are matched
     on this PC in milliseconds, from the application's own menu (every page, English and Arabic names), and the
     local AI is never called for them. Arabic used to wait for up to four local AI calls; it no longer does.
@@ -95,7 +109,7 @@ WHAT THIS IS
 
   WHERE IS THE SKYGUARD QA FOLDER? (INSTALL_ARABIC_VOICE.cmd, GET_ARABIC_VOICE.ps1, INSTALL_SPEECH_MODEL.cmd)
     Paste this into the File Explorer address bar:  %LOCALAPPDATA%\Programs\AIAgenticTestAgent\app
-    If Setup made a side-by-side copy:              %LOCALAPPDATA%\SkyGuardQA\app-23.16.0
+    If Setup made a side-by-side copy:              %LOCALAPPDATA%\SkyGuardQA\app-23.16.1
     Or right-click the SkyGuard QA shortcut > Open file location.
 
   New in 23.13.3:
@@ -152,20 +166,19 @@ HOW TO INSTALL (5 minutes)
 
 YOUR DATA
   Backed up before anything changes (patch-backups folder in your installation). Never deleted. If any step fails,
-  the previous version is restored automatically. To undo later: patch-tools\23.16.0\ROLLBACK_PATCH.cmd.
+  the previous version is restored automatically. To undo later: patch-tools\23.16.1\ROLLBACK_PATCH.cmd.
   The Arabic voice, the speech models and the voice settings are not touched; Setup verifies they are unchanged.
 
 IN THIS FOLDER
   SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe   the installer (wizard; unattended: /S /APP="<folder>")
   INSTALLATION_GUIDE.md          step by step, unattended install, protected folders, rollback, troubleshooting
-  PATCH_CHANGELOG.md             what is new in 23.16.0
-  VOICE_PERFORMANCE_REPORT.md    voice speed and accuracy, 23.14.1 / 23.15.1 against 23.16.0, measured
-  BROWSER_AUTOMATION_TEST_REPORT.md  the element engine on the hard-components test site, measured
-  USER_GUIDE.md                  fast voice commands and the element engine, step by step
+  PATCH_CHANGELOG.md             what is new in 23.16.1
+  USER_GUIDE.md                  creating many generated test cases in a suite, step by step
+  previous-23.16.0\              voice and element engine reports of 23.16.0 (measured)
   COMPATIBILITY_MATRIX.md        Fuse, ActiveMQ, ZAP, SMTP, browser and Windows versions: tested or not
   DEPENDENCY_INVENTORY.md        what each feature needs, all offline
   ROOT_CAUSE_ANALYSIS.md         what was found and changed, and why
-  RELEASE_INCLUSION_MANIFEST.md  every release included (23.4.0 to 23.16.0) and what each one added
+  RELEASE_INCLUSION_MANIFEST.md  every release included (23.4.0 to 23.16.1) and what each one added
   SECURITY_REPORT.md             security checks, controls and residual risks
   sbom.cdx.json                  software bill of materials (CycloneDX 1.5)
   TEST_REPORT.md, test-results\  what was tested, passed, failed, skipped or not executed
