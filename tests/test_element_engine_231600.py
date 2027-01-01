@@ -91,7 +91,30 @@ def _record(a, site):
     return a.stop_recording(run_id)
 
 
+def _freeze_before_december_2026(monkeypatch):
+    """The test site's calendar shows December 2026 only; the runner rightly refuses a date in the past. Run the
+    recording and the replay on a system date before it, so the test does not expire with the calendar."""
+    from datetime import datetime
+
+    from qa_platform import clock
+    from qa_platform.automation import date_rules, dsl, recorder
+
+    def frozen():
+        real = datetime.now().astimezone()
+        return real.replace(year=2026, month=11, day=20)
+
+    real_now = clock.now
+    for mod in (clock, date_rules, dsl, recorder):
+        monkeypatch.setattr(mod, "now", frozen)
+    # functions that took the clock as a default argument when they were defined
+    for fn in (dsl.ValueResolver.__init__, date_rules.detect, date_rules.convert_steps, date_rules.suggestions,
+               date_rules.convert_values, date_rules.preview):
+        if fn.__defaults__:
+            monkeypatch.setattr(fn, "__defaults__", tuple(frozen if d is real_now else d for d in fn.__defaults__))
+
+
 def test_record_hard_components_then_replay_on_redesigned_page(rt, site, monkeypatch):
+    _freeze_before_december_2026(monkeypatch)
     a = rt.automation
     site.events.clear()
     script = _record(a, site)
@@ -129,6 +152,10 @@ def test_record_hard_components_then_replay_on_redesigned_page(rt, site, monkeyp
     import subprocess
     from qa_platform.automation import pytest_export
     script.browser = "chromium"
+    # the exported file runs outside SkyGuard on the real clock: give it the calendar's own date, not the rule
+    for st in script.steps:
+        if isinstance(st.value, str) and st.value.startswith(("{{TODAY", "{{NOW")) and st.action == "pick_date":
+            st.value = "2026-12-05"
     code = pytest_export.to_pytest(script)
     f = tmp_path_for_export(script)
     f.write_text(code, encoding="utf-8")
