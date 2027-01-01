@@ -293,3 +293,17 @@ def test_planner_units():
     assert mission_plan.detect_kinds("don't run performance tests, just create the test cases") == ["test_cases"]
     assert not mission_plan.is_mission("generate test cases for user story 118", True)
     assert mission_plan.is_mission("find all stories ready for testing", False)
+
+
+def test_what_is_running_names_the_running_agents(env):
+    """'What is running' while another agent runs (it used to fail with KeyError 'name' on a busy PC)."""
+    c, rt, *_ = env
+    from qa_platform.agents.base import BaseAgent
+    from qa_platform.events import names as ev
+
+    class Runner(BaseAgent):
+        agent_id = "test_execution"
+
+    Runner(rt.bus).emit(ev.AGENT_STARTED, "Running a test", status="RUNNING", progress=0)
+    r = say(c, "what is running", conv="conv-status-0001")
+    assert r["status"] != "failed" and "Test Execution" in r["say"], r

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import socket
 import threading
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -77,10 +78,11 @@ const cal = el('div', {cls: 'cal', style: 'display:none'});
 const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const lead = B ? 0 : 1;   // the redesign starts the week on Monday: every day moves in the grid
 for (let i = 0; i < lead; i++) cal.append(el('span', {}));
+const CAL_YEAR = __CAL_YEAR__;   // December of next year, so the recorded date is always in the future
 for (let d = 1; d <= 31; d++) {
-  const wd = days[(d + 1) % 7];   // 1 December 2026 is a Tuesday
-  cal.append(el('div', {'aria-label': `${wd}, December ${d}, 2026`, on: {click: () => {
-    const iso = '2026-12-' + String(d).padStart(2, '0'); ev('date:' + iso); dateField.value = iso; cal.style.display = 'none'; }}}, String(d)));
+  const wd = days[new Date(CAL_YEAR, 11, d).getDay()];
+  cal.append(el('div', {'aria-label': `${wd}, December ${d}, ${CAL_YEAR}`, on: {click: () => {
+    const iso = CAL_YEAR + '-12-' + String(d).padStart(2, '0'); ev('date:' + iso); dateField.value = iso; cal.style.display = 'none'; }}}, String(d)));
 }
 const dateField = el('input', {type: 'text', readonly: 'readonly', 'aria-label': 'Travel date', placeholder: 'YYYY-MM-DD'});
 const datep = sec('Travel date', wrap(dateField), wrap(el('button', {type: 'button', on: {click: () => { cal.style.display = 'grid'; }}}, 'Pick a date')), cal);
@@ -142,7 +144,9 @@ b.addEventListener('click', () => fetch('/ev?n=pay&t=' + (performance.timeOrigin
 document.body.append(b);
 </script></body></html>"""
 
-PAGES = {"/main.html": MAIN, "/outer.html": OUTER, "/inner.html": INNER}
+# December of next year: the recorded travel date never falls into the past (the playback refuses past dates)
+CAL_YEAR = date.today().year + 1
+PAGES = {"/main.html": MAIN.replace("__CAL_YEAR__", str(CAL_YEAR)), "/outer.html": OUTER, "/inner.html": INNER}
 
 
 class HardSite:

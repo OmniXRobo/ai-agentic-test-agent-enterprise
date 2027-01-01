@@ -21,10 +21,11 @@ APP = Path(os.environ.get("APP_DIR", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from hard_site import HardSite  # noqa: E402
+from hard_site import CAL_YEAR, HardSite  # noqa: E402
+from datetime import date  # noqa: E402
 from qa_platform.automation.dsl import Script, Step, Target  # noqa: E402
 
-EXPECTED = ["name:Ann Lee", "password:set", "save", "refresh", "tier:Gold", "city:Dubai", "date:2026-12-05",
+EXPECTED = ["name:Ann Lee", "password:set", "save", "refresh", "tier:Gold", "city:Dubai", f"date:{CAL_YEAR}-12-05",
             "select:Dubai", "delete:shipping", "pay", "promo:SAVE10", "download", "item:2"]
 SECRET = "s3cret-Pa55"
 
@@ -79,7 +80,7 @@ def _record(a, site):
     s.command("type", ('input[placeholder="City"]', "Du")); pause(0.8)
     s.command("click", 'role=option[name="Dubai"]'); pause()
     s.command("click", "text=Pick a date"); pause()
-    s.command("click", '[aria-label="Saturday, December 5, 2026"]'); pause()
+    s.command("click", f'[aria-label="{date(CAL_YEAR, 12, 5):%A}, December 5, {CAL_YEAR}"]'); pause()
     s.command("click", 'tr:has-text("Dubai") >> text=Select'); pause()
     s.command("click", "xpath=//h4[.='Shipping address']/following-sibling::button"); pause()
     s.command("frame_click", (['iframe[title="Payment"]', 'iframe[title="Card form"]'], "text=Confirm payment")); pause(0.8)

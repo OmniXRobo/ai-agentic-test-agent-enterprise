@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth import carry_user
 from ..agents.base import BaseAgent, new_run_id
+from ..agents.registry import AGENTS_BY_ID
 from ..ai.gateway import AIGateway
 from ..automation.service import AutomationService
 from ..clock import now, now_iso
@@ -1186,7 +1187,9 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
                        navigate="#/command-center")
 
     def _cmd_status(self, conv: Conversation, intent: Intent) -> Outcome:
-        running = [s["name"] for s in self.state.snapshot() if s["status"] == "RUNNING" and s["agent_id"] != "voice_command"]
+        # the state snapshot has no agent names: they come from the registry
+        running = [AGENTS_BY_ID[s["agent_id"]].name if s["agent_id"] in AGENTS_BY_ID else s["agent_id"]
+                   for s in self.state.snapshot() if s["status"] == "RUNNING" and s["agent_id"] != "voice_command"]
         today = now().date().isoformat()
         rows = [r for r in self.runs.list(limit=500) if (r.get("started_at") or "").startswith(today)]
         passed = sum(r["status"] == "PASSED" for r in rows)
