@@ -406,3 +406,15 @@ def test_files_api_suggestions_and_bundle(rt):
     p = c.post("/api/automation/date-rules/preview", json={"values": ["{{TODAY+1d:%d/%m/%Y}}"]}).json()["items"][0]
     assert p["now"] == (datetime.now() + timedelta(days=1)).strftime("%d/%m/%Y") and p["label"].startswith("Current system date + 1 day")
     assert c.delete(f"/api/automation/scripts/{s.id}/files/a.txt").json()["items"] == []
+
+
+def test_time_only_value_uses_the_nearest_offset_across_midnight():
+    """A time has no day: 12:06 AM recorded at 10:06 PM is two hours ahead, not 22 hours back."""
+    from datetime import datetime
+
+    from qa_platform.automation import date_rules
+
+    late = lambda: datetime(2027, 1, 1, 22, 6)  # noqa: E731
+    assert date_rules.detect("12:06 AM", clock=late)["rule"] == "{{NOW+2h:%I:%M %p}}"
+    early = lambda: datetime(2027, 1, 1, 1, 0)  # noqa: E731
+    assert date_rules.detect("11:00 PM", clock=early)["rule"] == "{{NOW-2h:%I:%M %p}}"

@@ -98,6 +98,12 @@ def format_from_placeholder(placeholder: str | None) -> str | None:
     return out if "%" in out else None
 
 
+def _nearest(minutes: int) -> int:
+    """A time without a date has no day: 12:06 AM typed at 10:06 PM is two hours ahead, not 22 hours back."""
+    minutes %= 1440
+    return minutes - 1440 if minutes > 720 else minutes
+
+
 def detect(value: Any, clock: Callable[[], datetime] = now, placeholder: str | None = None) -> dict[str, str] | None:
     """The rule for a value that is a date, a date and time, or a time; None for anything else.
 
@@ -125,6 +131,8 @@ def detect(value: Any, clock: Callable[[], datetime] = now, placeholder: str | N
                 return None
             when = parsed_own if has_date else current.replace(hour=parsed_own.hour, minute=parsed_own.minute)
             minutes = int((when - current).total_seconds() // 60)
+            if not has_date:
+                minutes = _nearest(minutes)
             if abs(minutes) > MAX_DAYS * 1440:
                 return None
             minutes = _snap(minutes)
@@ -136,8 +144,7 @@ def detect(value: Any, clock: Callable[[], datetime] = now, placeholder: str | N
             return None
         t, fmt = parsed
         when = current.replace(hour=t.hour, minute=t.minute)
-        minutes = int((when - current).total_seconds() // 60)
-        minutes = _snap(minutes)
+        minutes = _snap(_nearest(int((when - current).total_seconds() // 60)))
         rule = "{{NOW" + _offsets(minutes, days_first=False) + f":{fmt}}}}}"
         return {"rule": rule, "label": label(rule) or rule, "original": value}
     if not _HAS_YEAR.search(text):
