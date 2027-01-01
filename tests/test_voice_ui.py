@@ -356,6 +356,11 @@ def test_ac21_command_center_push_to_talk_and_settings_still_work(browser, serve
     page.click("#ccMic")
     page.wait_for_timeout(300)
     page.evaluate("window.__say(500)")
+    # 23.17.0: the mic writes into the instruction box; nothing runs until Send
+    expect(page.locator("#ccTyped textarea")).to_have_value("open reports", timeout=10000)
+    page.click("#ccMic")  # stop writing
+    assert "open reports" not in h.commands
+    page.click("#ccTyped button[type=submit]")
     page.wait_for_function("location.hash === '#/reports'", timeout=10000)
     page.evaluate("location.hash = '#/voice'")
     page.wait_for_selector("#vset")
@@ -368,6 +373,37 @@ def test_ac21_command_center_push_to_talk_and_settings_still_work(browser, serve
     assert s["wake_listening"] is True and s["address_as"] == "Chief"
     h.say("Captain")
     assert "Yes, Chief. I'm listening." in h.spoken()
+    assert not h.errors, h.errors
+    ctx.close()
+
+
+def test_orchestrator_dictate_edit_send_plan_card(browser, server):
+    """23.17.0: speak a long instruction, it is written into the box, edit it, Send, the plan card waits for approval."""
+    put(server, wake_listening=False)
+    ctx, page, h = open_page(browser, server, "command-center")
+    expect(page.locator("#ccMic")).to_be_visible()
+    page.click("#ccMic")
+    page.wait_for_timeout(300)
+    h.say("check TFS for the user stories of the current sprint that are ready for testing")
+    h.say("generate the test cases and the automation scripts and run them")
+    box = page.locator("#ccTyped textarea")
+    expect(box).to_have_value("check TFS for the user stories of the current sprint that are ready for testing "
+                              "generate the test cases and the automation scripts and run them", timeout=10000)
+    page.click("#ccMic")  # finished speaking
+    assert not [c for c in h.commands if c], h.commands  # nothing was sent while dictating
+    box.fill(box.input_value() + " and generate the QA report")  # the person edits the text
+    page.click("#ccTyped button[type=submit]")
+    card = page.locator("#ccPlan .mp-card")
+    expect(card).to_be_visible(timeout=10000)
+    expect(card).to_contain_text("Find the user stories ready for testing")
+    expect(card).to_contain_text("Generate test cases from the acceptance criteria")
+    expect(card).to_contain_text("Approve")
+    # nothing ran before approval
+    m = httpx.get(server + "/api/voice/missions").json()["items"][0]
+    assert m["status"] == "awaiting_approval"
+    card.locator("[data-mp=reject]").click()
+    expect(page.locator("#ccPlan .mp-card")).to_have_count(0, timeout=8000)
+    assert httpx.get(server + f"/api/voice/missions/{m['id']}").json()["mission"]["status"] == "rejected"
     assert not h.errors, h.errors
     ctx.close()
 

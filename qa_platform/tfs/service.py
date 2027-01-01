@@ -638,6 +638,34 @@ class TfsService:
         key = (self.active_mode(), self.profile()["project"])
         return self.meta_cache.get_or_set(("meta", key), lambda: self._with_client(load))
 
+    def iteration_dates(self) -> list[dict[str, Any]]:
+        """23.17.0: iterations with their start and finish dates (for "the current sprint")."""
+        def load(c: AzureDevOpsClient) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+
+            def walk(node: dict[str, Any]) -> None:
+                parts = [p for p in (node.get("path") or "").split("\\") if p]
+                if len(parts) >= 2 and parts[1] == "Iteration":
+                    parts.pop(1)
+                attrs = node.get("attributes") or {}
+                if len(parts) >= 2:
+                    out.append({"path": "\\".join(parts), "name": node.get("name") or parts[-1],
+                                "start": attrs.get("startDate"), "finish": attrs.get("finishDate")})
+                for child in node.get("children") or []:
+                    walk(child)
+
+            walk(c.iterations())
+            return out
+
+        key = ("iteration_dates", self.active_mode(), self.profile()["project"])
+        return self.meta_cache.get_or_set(key, lambda: self._with_client(load))
+
+    def state_categories(self) -> dict[str, dict[str, str]]:
+        """23.17.0: {work item type: {state: state category}} from the project's process."""
+        key = ("state_categories", self.active_mode(), self.profile()["project"])
+        return self.meta_cache.get_or_set(key, lambda: self._with_client(lambda c: {
+            t["name"]: {s["name"]: s.get("category") or "" for s in t.get("states") or []} for t in c.work_item_types()}))
+
     def types_for(self, category: str) -> list[str]:
         """Real work item types for a category (e.g. Bug, Defect or Issue for 'bug')."""
         cat = self.meta()["categories"].get(category)

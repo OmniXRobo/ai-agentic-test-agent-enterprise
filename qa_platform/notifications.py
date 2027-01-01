@@ -33,6 +33,10 @@ RULES: dict[str, tuple[str, str, str]] = {
     names.AI_UNAVAILABLE: ("system", "error", "On-Premise AI unavailable"),
     names.TFS_UNAVAILABLE: ("system", "error", "TFS connection unavailable"),
     names.SYSTEM_DIAGNOSTICS_COMPLETED: ("system", "info", "System diagnostics finished"),
+    # 23.17.0: AI QA Orchestrator (Voice Radar)
+    names.MISSION_PLANNED: ("system", "warning", "QA plan waiting for your approval"),
+    names.MISSION_COMPLETED: ("system", "success", "QA plan finished"),
+    names.MISSION_FAILED: ("system", "error", "QA plan stopped"),
 }
 
 

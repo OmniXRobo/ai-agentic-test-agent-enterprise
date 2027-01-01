@@ -5,14 +5,18 @@ import { state, subscribe, onTick, loadHealth } from "../store.js";
 import { agentState, activeAgent } from "../agent-state.js";
 import { esc, toast } from "../util.js";
 import {
-  voice, onVoice, conversationId, sendCommand, listen, cancelListening, loadSettings, agentName, stopSpeaking,
-  wakeCapable, wakeName, applyAmbience, speak, settingsChanged,
+  voice, onVoice, conversationId, sendCommand, cancelListening, loadSettings, agentName, stopSpeaking,
+  wakeCapable, wakeName, applyAmbience, speak, settingsChanged, dictate, stopDictation, newSession, refreshMission,
 } from "../voice.js";
+import { planCardHtml, missionPanelHtml, missionAction } from "../mission-panel.js";
 import { api } from "../api.js";
 import { testRadio } from "../radio.js";
-import { setWakeListening, talkNow } from "../voice-agent.js";
+import { setWakeListening } from "../voice-agent.js";
 
 const EXAMPLES = [
+  "Check TFS for the user stories of the current sprint that are ready for testing, create the test plan, test suites, test cases and automation scripts, run them and email me the report",
+  "Run a load test with 50 users for 10 minutes and a security scan, then generate the report",
+  "Compare https://old.example.com and https://new.example.com on the login page",
   "Open user story 118", "Generate test cases for user story 118", "Automate user story 118", "Create the test plan", "Generate automation for test case 1280",
   "Run test case 1280", "Run it again", "Show failed tests", "Show me the evidence", "Start manual recording",
   "Open the calendar", "Select tomorrow", "Stop recording", "Test the TFS connection", "Check the local AI",
@@ -20,8 +24,9 @@ const EXAMPLES = [
 ];
 
 const VOICE_STATE = {
-  idle: ["IDLE", "READY", "Standing by. Press the mic, then speak."],
+  idle: ["IDLE", "READY", "Standing by. Press the mic and speak: your words are written in the box below. Edit them, then press Send."],
   listening: ["LISTENING", "LISTENING", "Speak now. It stops when you pause."],
+  dictating: ["WRITING", "LISTENING", "Writing what you say into the box. Press the mic again when you finish, check the text, then press Send."],
   transcribing: ["TRANSCRIBING", "TRANSCRIBING", "Turning your words into text on this PC…"],
   thinking: ["UNDERSTANDING", "THINKING", "Working out what you asked…"],
   executing: ["EXECUTING", "EXECUTING", "A specialist agent is working on it."],
@@ -35,7 +40,7 @@ const BARS = 36;
 let cleanups = [];
 let lastOwner = null; // the agent the last command was handed to
 
-function voiceState() { return voice.speaking ? "speaking" : voice.status; }
+function voiceState() { return voice.speaking ? "speaking" : voice.dictating && voice.status !== "transcribing" ? "dictating" : voice.status; }
 
 function logHtml() {
   if (!voice.log.length) return `<p class="ck-empty">No traffic yet. Press the mic and give an order, or type one below. Replies come back over the radio and are logged here.</p>`;
@@ -121,6 +126,12 @@ export async function mount(view) {
       voice.pending = context?.pending || null;
     } catch { /* history is a convenience */ }
   }
+  if (!voice.mission) {
+    try {
+      const { items } = await api(`/api/voice/missions?conversation_id=${encodeURIComponent(conversationId)}&limit=1`);
+      if (items?.[0]) refreshMission(items[0].id);
+    } catch { /* the plan panel is a convenience */ }
+  }
   // Load the offline speech model in the background so the first command is not slow.
   if ((s.stt_engine === "builtin" || (s.stt_engine === "local" && s.stt_api === "faster_whisper")) && s.voice_enabled !== false) api("/api/voice/warmup", { method: "POST", body: {} }).catch(() => {});
   const wakeMode = wakeCapable(s) && s.wake_listening !== false;
@@ -154,12 +165,14 @@ export async function mount(view) {
           <h3>COMMS LOG</h3>
           <div class="vlog" id="ccLog" aria-live="polite"></div>
           <div class="row" id="ccConfirm" hidden><span class="muted">Confirm this operation?</span><button class="btn primary" id="ccYes">Confirm</button><button class="btn" id="ccNo">Cancel</button></div>
+          <div id="ccPlan"></div>
           <form class="row ck-typed" id="ccTyped"><span class="ck-prompt" aria-hidden="true">&gt;</span>
-            <input name="text" placeholder="Type an order, for example: automate user story 118" autocomplete="off" maxlength="500" dir="auto">
-            <button class="btn primary" type="submit">Send</button></form>
+            <textarea name="text" rows="2" placeholder="Press the mic and speak, or type. For example: check TFS for stories ready for testing, create test cases and automation, run them and email me the report" autocomplete="off" maxlength="6000" dir="auto"></textarea>
+            <span class="ck-sendcol"><button class="btn primary" type="submit">Send</button><button class="btn small" type="button" id="ccNew" title="Start a new QA session: nothing from this conversation is carried over">New session</button></span></form>
+          <small class="muted" id="ccCount"></small>
         </section>
       </div>
-      <section class="ck-panel"><h3>COMMAND HANDOFF</h3><div class="handoff" id="ccHandoff"></div></section>
+      <section class="ck-panel"><h3>COMMAND HANDOFF</h3><div class="handoff" id="ccHandoff"></div><div id="ccMission"></div></section>
       <div class="cc-bottom">
         <section class="ck-panel"><h3>RADIO CONFIGURATION</h3>${radioHtml(s)}</section>
         <section class="ck-panel"><h3>ORDERS YOU CAN GIVE</h3>
@@ -170,26 +183,43 @@ export async function mount(view) {
     </div>`;
 
   const $ = (sel) => view.querySelector(sel);
+  let missionKey = "";
+  const renderMission = () => {
+    const m = voice.mission;
+    const k = m ? JSON.stringify([m.id, m.status, m.summary, (m.steps || []).map((s) => [s.status, s.output, s.error, s.attempts, (s.log || []).length])]) : "";
+    if (k === missionKey) return;
+    // keep what the person typed or ticked on the card while it is re-drawn
+    const card = $("#ccPlan");
+    const email = card.querySelector("[name=email_to]")?.value;
+    const ticked = new Map([...card.querySelectorAll("[name=story]")].map((c) => [c.value, c.checked]));
+    missionKey = k;
+    card.innerHTML = planCardHtml(m);
+    if (email) { const f = card.querySelector("[name=email_to]"); if (f) f.value = email; }
+    card.querySelectorAll("[name=story]").forEach((c) => { if (ticked.has(c.value)) c.checked = ticked.get(c.value); });
+    $("#ccMission").innerHTML = missionPanelHtml(m);
+  };
   const bars = [...view.querySelectorAll("#ccMeter i")];
   let shown = {};
 
   const update = () => {
     const vs = voiceState();
     const [label, , hint] = VOICE_STATE[vs] || VOICE_STATE.idle;
-    const level = vs === "listening" || voice.wake ? voice.level : vs === "speaking" ? 0.35 + Math.random() * 0.3 : 0;
+    const level = vs === "listening" || vs === "dictating" || voice.wake ? voice.level : vs === "speaking" ? 0.35 + Math.random() * 0.3 : 0;
     bars.forEach((b, i) => {
       const center = 1 - Math.abs(i - (BARS - 1) / 2) / (BARS / 2);
       b.style.transform = `scaleY(${Math.max(0.06, Math.min(1, level * (0.5 + center) * (0.75 + Math.random() * 0.5)))})`;
     });
+    renderMission();
     const key = `${voice.log.length}|${vs}|${voice.error}|${voice.pending?.kind}|${voice.wake}|${voice.wakeState}|${voice.following}|${voice.settings?.wake_listening}|${voice.micError}|${voice.executing?.owner}`;
     if (key === shown.key) return;
     shown.key = key;
-    view.querySelector(".cockpit").dataset.state = vs === "speaking" ? "speaking" : vs === "idle" || vs === "completed" ? "idle" : vs === "listening" ? "listening" : "thinking";
+    view.querySelector(".cockpit").dataset.state = vs === "speaking" ? "speaking" : vs === "idle" || vs === "completed" ? "idle" : vs === "listening" || vs === "dictating" ? "listening" : "thinking";
     $("#ccState").textContent = voice.wakeState === "on" && vs === "idle" && !voice.following ? `LISTENING FOR "${wakeName().toUpperCase()}"` : voice.following && vs === "idle" ? "LISTENING" : label;
     $("#ccHint").textContent = voice.micError || voice.error || (voice.settings?.stt_engine === "off" ? "Voice input is off; type your instruction." : hint);
     const mic = $("#ccMic");
-    mic.classList.toggle("on", vs === "listening");
-    mic.disabled = voice.settings?.stt_engine === "off" || voice.settings?.voice_enabled === false || vs === "thinking" || vs === "transcribing";
+    mic.classList.toggle("on", vs === "listening" || vs === "dictating");
+    mic.setAttribute("aria-label", voice.dictating ? "Stop writing" : "Speak an instruction");
+    mic.disabled = voice.settings?.stt_engine === "off" || voice.settings?.voice_enabled === false || vs === "thinking" || (vs === "transcribing" && !voice.dictating);
     const log = $("#ccLog");
     log.innerHTML = logHtml();
     log.scrollTop = log.scrollHeight;
@@ -216,15 +246,55 @@ export async function mount(view) {
   update();
 
   const run = (fn) => fn().catch((err) => { update(); if (err?.message) toast(err.message, "error"); });
-  $("#ccMic").addEventListener("click", () => run(talkNow));
-  $("#ccCancel").addEventListener("click", () => { cancelListening(); stopSpeaking(); if (voice.pending) run(() => sendCommand("cancel")); });
-  $("#ccWake")?.addEventListener("click", () => run(() => setWakeListening(voice.settings?.wake_listening === false)));
-  $("#ccTyped").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const text = e.target.text.value;
-    e.target.text.value = "";
-    run(() => sendCommand(text, "typed"));
+  // 23.17.0: the mic writes into the instruction box; nothing is sent or executed until Send is pressed
+  // (or the word "send" is said on its own, which is the same as pressing Send).
+  const box = $("#ccTyped").elements.text;
+  const count = () => { $("#ccCount").textContent = box.value.length > 400 ? `${box.value.length} / 6000` : ""; };
+  const grow = () => { box.style.height = "auto"; box.style.height = `${Math.min(260, box.scrollHeight)}px`; count(); };
+  let base = null; // the box text before the sentence being heard (browser recognition shows words as they come)
+  const write = (text, final) => {
+    if (base === null) base = box.value.replace(/\s+$/, "");
+    box.value = `${base}${base ? " " : ""}${text}`;
+    if (final) base = null;
+    grow();
+    box.scrollTop = box.scrollHeight;
+  };
+  const send = () => {
+    const text = box.value.trim();
+    if (!text) return;
+    if (voice.dictating) stopDictation();
+    box.value = "";
+    grow();
+    run(() => sendCommand(text, voice.lastInput === "voice" ? "speech" : "typed"));
+    voice.lastInput = null;
+  };
+  $("#ccMic").addEventListener("click", () => {
+    if (voice.dictating) { stopDictation(); return; }
+    run(async () => {
+      voice.lastInput = "voice";
+      const r = await dictate(write);
+      if (r?.sent) send();
+      box.focus();
+    });
   });
+  box.addEventListener("input", grow);
+  box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+  $("#ccNew").addEventListener("click", () => {
+    if (voice.dictating) stopDictation();
+    newSession();
+    box.value = "";
+    grow();
+    toast("New QA session started. Nothing from the last conversation is carried over.", "info");
+  });
+  const onMission = (e) => {
+    const b = e.target.closest("[data-mp]");
+    if (b) run(() => missionAction(b));
+  };
+  $("#ccPlan").addEventListener("click", onMission);
+  $("#ccMission").addEventListener("click", onMission);
+  $("#ccCancel").addEventListener("click", () => { if (voice.dictating) stopDictation(); cancelListening(); stopSpeaking(); if (voice.pending) run(() => sendCommand("cancel")); });
+  $("#ccWake")?.addEventListener("click", () => run(() => setWakeListening(voice.settings?.wake_listening === false)));
+  $("#ccTyped").addEventListener("submit", (e) => { e.preventDefault(); send(); });
   view.querySelectorAll("[data-say]").forEach((b) => b.addEventListener("click", () => run(() => sendCommand(b.dataset.say, "typed"))));
   // 23.16.0: "Did you mean ...?" buttons in the comms log open the page chosen (no local AI involved)
   $("#ccLog").addEventListener("click", (e) => { const b = e.target.closest("[data-vsay]"); if (b && b.dataset.vsay) run(() => sendCommand(b.dataset.vsay, "typed")); });

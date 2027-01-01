@@ -24,7 +24,7 @@ class PageIn(BaseModel):
 
 
 class CommandIn(BaseModel):
-    text: str = Field(min_length=1, max_length=500)
+    text: str = Field(min_length=1, max_length=6000)  # 23.17.0: a whole QA instruction for the orchestrator
     conversation_id: str = Field(min_length=8, max_length=64, pattern=r"^[\w-]+$")
     source: Literal["speech", "typed"] = "typed"
     page: PageIn | None = None

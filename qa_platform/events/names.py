@@ -53,6 +53,12 @@ VOICE_COMMAND_COMPLETED = "voice.command.completed"
 VOICE_COMMAND_FAILED = "voice.command.failed"
 # The command moved from the Voice Command Agent to the agent that does the work (and back).
 VOICE_HANDOFF = "voice.handoff"
+# 23.17.0: the AI QA Orchestrator's plans (Voice Radar): planned, each step, finished
+MISSION_PLANNED = "mission.planned"
+MISSION_UPDATED = "mission.updated"
+MISSION_STEP = "mission.step"
+MISSION_COMPLETED = "mission.completed"
+MISSION_FAILED = "mission.failed"
 
 # 23.12.0: API Testing
 API_RUN_COMPLETED = "api.run.completed"

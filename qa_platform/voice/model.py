@@ -34,6 +34,7 @@ class Conversation:
     saved_case_ids: list[int] = field(default_factory=list)  # test cases saved to TFS by the last "save the test cases"
     data_case_ids: list[int] = field(default_factory=list)  # test cases of the last test data generation
     script_ids: list[str] = field(default_factory=list)  # 23.3.3: framework scripts made by the last voice generation
+    story_ids: list[int] = field(default_factory=list)  # 23.17.0: the user stories the orchestrator works on ("those")
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 

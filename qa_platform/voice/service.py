@@ -581,7 +581,16 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
                 "test_plan_id": c.test_plan_id, "test_plan_name": c.test_plan_name, "sprint": c.sprint,
                 "suite_selection": dict(c.suite_selection), "focus": c.focus, "last_action": c.last_action,
                 "case_runs": list(c.case_runs), "saved_case_ids": list(c.saved_case_ids), "data_case_ids": list(c.data_case_ids),
-                "script_id": c.script_id, "script_ids": list(c.script_ids)}
+                "script_id": c.script_id, "script_ids": list(c.script_ids), "story_ids": list(c.story_ids),
+                "mission": self._mission_state(conversation_id)}
+
+    def _mission_state(self, conversation_id: str) -> dict[str, Any] | None:
+        ms = getattr(self, "missions", None)
+        if ms is None:
+            return None
+        row = self.db.query_one("SELECT id, status FROM missions WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1",
+                                (conversation_id,))
+        return dict(row) if row else None
 
     @staticmethod
     def _apply_page(conv: Conversation, page: dict[str, Any] | None) -> None:
@@ -674,6 +683,12 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         meter = _LLM_METER.start()
         arabic = has_arabic(text or "")
         spoken = self.strip_wake_name(text or "") or (text or "")
+        # 23.17.0: a multi-step QA instruction becomes a plan for approval; "yes" / "cancel" answer a waiting plan
+        planned = self._mission_entry(text, spoken, conversation_id=conversation_id, source=source, arabic=arabic)
+        if planned is not None:
+            planned["timings"] = {"llm_calls": meter.calls, "llm_ms": round(meter.ms), "level": 3,
+                                  "server_ms": round((time.perf_counter() - started) * 1000, 1)}
+            return planned
         t = time.perf_counter()
         fast = self._fast_route(spoken) if self._fast_allowed(conversation_id) else None
         match_ms = (time.perf_counter() - t) * 1000
@@ -698,6 +713,124 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
                    "status": reply.get("status"), "language": "ar" if arabic else "en", **timings})
         log.info(f"voice command level {level}: {round(total_ms)} ms, {meter.calls} AI call(s) "
                  f"({round(meter.ms)} ms), match {match_ms:.1f} ms")
+        return reply
+
+    # ---- 23.17.0 AI QA Orchestrator ------------------------------------------------------------------------------
+
+    def _mission_entry(self, text: str, spoken: str, *, conversation_id: str, source: str,
+                       arabic: bool) -> dict[str, Any] | None:
+        """The orchestrator's part of a command: answer a plan that waits (yes / cancel), or turn a multi-step
+        instruction into a plan. None: an ordinary voice command, handled as before."""
+        from . import mission as mission_mod, mission_plan
+
+        ms = getattr(self, "missions", None)
+        if ms is None or not (spoken or "").strip():
+            return None
+        conv = self._conv(conversation_id)
+        waiting = ms.awaiting(conversation_id)
+        denied = self._mission_denied()
+        if waiting is not None:
+            if mission_mod.YES.match(spoken):
+                if denied:
+                    return self._mission_reply(conversation_id, text, source, waiting, "failed", denied, arabic,
+                                               "حسابك للعرض فقط، فلا يمكنه الموافقة على الخطة.")
+                m = ms.approve(waiting["id"])
+                say = (f"Approved. I'm starting the plan: {len(m['steps'])} steps. I'll report each one as it finishes."
+                       if waiting["status"] == "awaiting_approval" else "Approved. I'm continuing with the stories you chose.")
+                return self._mission_reply(conversation_id, text, source, m, "accepted", say, arabic,
+                                           "حاضر، بدأت تنفيذ الخطة. سأبلغك بكل خطوة.")
+            if mission_mod.NO.match(spoken):
+                m = ms.reject(waiting["id"], "said: " + privacy.redact(spoken)[:80])
+                return self._mission_reply(conversation_id, text, source, m, "completed",
+                                           "Cancelled. The plan was not started.", arabic, "تم إلغاء الخطة ولم يبدأ التنفيذ.")
+        pending = conv.pending if conv.pending and time.monotonic() - conv.pending["at"] < PENDING_SECONDS else None
+        if pending and pending.get("kind") == "input":
+            return None
+        try:
+            if self._active_recording(conv):
+                return None  # spoken browser actions while recording stay with the recorder
+        except Exception:  # noqa: BLE001 - no recording service attached
+            pass
+        english = spoken
+        kinds_ar = mission_plan.detect_kinds(spoken) if arabic else []
+        if arabic:
+            if len(kinds_ar) < 2 and not (kinds_ar and kinds_ar[0] in ("tfs_ready_stories", "email")):
+                return None
+            from skyguard_agent.translate import to_english
+
+            english = to_english(spoken, self._ai_chat())[0] or spoken
+        try:
+            rule = intents.parse(english)
+        except Exception:  # noqa: BLE001
+            rule = None
+        single = rule is not None and rule.command not in ("unclear",)
+        kinds = None
+        if arabic:
+            merged = list(dict.fromkeys(mission_plan.detect_kinds(english) + kinds_ar))
+            kinds = [k for k in mission_plan.ORDER if k in merged]
+        elif not mission_plan.is_mission(english, single, ms.in_session(conversation_id)):
+            if single or len(english.split()) < 12 or mission_plan.detect_kinds(english):
+                return None
+            kinds = self._ai_mission_kinds(english)
+            if not kinds:
+                return None
+        if denied:
+            return {"command_id": None, "status": "failed", "say": denied, "speak": denied, "navigate": None, "verify": None,
+                    "owner": "orchestration", "agent_name": self.agent_name(), "command": "mission", "via": "orchestrator",
+                    "context": self.context(conversation_id)}
+        m = ms.plan(spoken, conversation_id=conversation_id, english=english if arabic else None,
+                    language="ar" if arabic else "en", source=source, kinds=kinds)
+        if m["status"] == "running":  # no approval gate, and Preferences let such plans start at once
+            return self._mission_reply(conversation_id, text, source, m, "accepted",
+                                       "This plan only reads and reports, so it starts now. " +
+                                       mission_plan.summary_line(m["plan"]).split(" Shall I start?")[0], arabic,
+                                       "الخطة للقراءة فقط، وبدأت التنفيذ.")
+        return self._mission_reply(conversation_id, text, source, m, "needs_confirmation",
+                                   mission_plan.summary_line(m["plan"]), arabic,
+                                   f"فهمت الخطة: {len(m['steps'])} خطوات، والتفاصيل على الشاشة. هل أبدأ؟ قل نعم للموافقة أو إلغاء.")
+
+    def _mission_denied(self) -> str | None:
+        """A QA plan creates TFS items and runs tests: view-only accounts and the Viewer voice permission may not."""
+        from ..auth import FULL_ROLES, current_user
+
+        u = current_user()
+        if u is not None and getattr(u, "role", None) not in FULL_ROLES:
+            return "Your account is view only, so it can't approve QA plans. A Tester or Admin can."
+        if (self.config().get("voice_role") or "full") == "viewer":
+            return "Voice permissions are set to Viewer, so QA plans can't be started by voice. Change it in Voice settings."
+        return None
+
+    def _ai_mission_kinds(self, text: str) -> list[str] | None:
+        """Only when the rules find no step in a long instruction: the local AI may name step kinds, from the list."""
+        from . import mission_plan
+
+        if not self.ai.config().get("base_url"):
+            return None
+
+        class _Steps(BaseModel):
+            steps: list[str] = Field(default_factory=list, max_length=20)
+
+        try:
+            with _LLM_METER.call():
+                r = self.ai.complete_json(mission_plan.AI_PLAN_SYSTEM, f"Instruction: {text[:2000]}", _Steps, max_tokens=200)
+        except QAError:
+            return None
+        kinds = [k for k in mission_plan.ORDER if k in set(r.steps) and k != "save_cases"]
+        return kinds or None
+
+    def _mission_reply(self, conversation_id: str, text: str, source: str, m: dict[str, Any], status: str, say: str,
+                       arabic: bool, arabic_line: str) -> dict[str, Any]:
+        stored = privacy.redact(text) if self.config().get("keep_transcripts", True) else "(transcript not kept)"
+        command_id = self.db.execute(
+            "INSERT INTO voice_commands (conversation_id, text, source, status, command, reply, created_at, finished_at)"
+            " VALUES (?,?,?,?,?,?,?,?)", (conversation_id, stored, source, status, "mission", say, now_iso(), now_iso())).lastrowid
+        speak = compose(status, say, self.style(), address=self.address()) if status != "needs_confirmation" else say
+        reply = {"command_id": command_id, "status": status, "say": say, "speak": arabic_line if arabic else speak,
+                 "navigate": None, "verify": None, "owner": "orchestration", "agent_name": self.agent_name(),
+                 "command": "mission", "via": "orchestrator", "mission": public_mission(m),
+                 "context": self.context(conversation_id)}
+        if arabic:
+            reply.update(language="ar", say_en=say)
         return reply
 
     def _fast_route(self, spoken: str) -> Any:
@@ -1507,3 +1640,15 @@ class VoiceService(SafetyCommands, AutomationCommands, GuidedCommands, DesignCom
         return Outcome("completed", "There is nothing waiting for your confirmation.")
 
     _cmd_cancel = _cmd_confirm
+
+
+def public_mission(m: dict[str, Any]) -> dict[str, Any]:
+    """A plan as the Command Center shows it (no audit rows, step logs trimmed)."""
+    steps = [{**{k: v for k, v in st.items() if k != "log"}, "log": (st.get("log") or [])[-5:]} for st in m.get("steps") or []]
+    plan = m.get("plan") or {}
+    return {"id": m["id"], "status": m["status"], "instruction": m.get("instruction"), "english": m.get("english"),
+            "language": m.get("language"), "created_at": m.get("created_at"), "approved_by": m.get("approved_by"),
+            "approved_at": m.get("approved_at"), "finished_at": m.get("finished_at"), "summary": m.get("summary"),
+            "steps": steps, "gates": plan.get("gates") or [], "gate_labels": plan.get("gate_labels") or [],
+            "questions": plan.get("questions") or [], "structured_prompt": plan.get("structured_prompt"),
+            "context": plan.get("context") or {}}

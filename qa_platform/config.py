@@ -73,6 +73,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "generation_timeout_seconds": 600,
     },
     "defects": {"creation_mode": "review"},  # review | automatic | disabled
+    # 23.17.0 AI QA Orchestrator (Voice Radar): approval and readiness rules. Empty ready_states: read from the process.
+    "orchestrator": {"high_load_users": 100, "max_retries": 2, "retry_backoff_s": 5.0, "approve_each_gate": False,
+                     "auto_run_without_gates": False, "ready_states": [],
+                     "ready_tags": ["ready for test", "ready for testing", "ready for qa"], "security_wait_s": 3600},
     "performance": {"jmeter_home": "", "java_home": "", "min_free_disk_mb": 1024},
     # Visible playback: the tactical cursor moves to each element, the element is highlighted, then Playwright acts.
     "playback": {"visual_cursor": True, "highlight": True, "cursor_speed_ms": 450, "click_sound": True,
