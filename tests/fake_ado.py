@@ -246,6 +246,12 @@ class FakeAzureDevOps:
                 self.lose_next_create = False
                 raise httpx.ReadTimeout("the response was lost", request=request)
             return httpx.Response(200, json=self._wi(i))
+        m = re.match(rf"{re.escape(proj)}/_apis/wit/workItems/(\d+)/comments$", path, re.I)
+        if m:  # 23.18.0: Discussion comments (developer notes on a bug)
+            i = int(m.group(1))
+            return httpx.Response(200, json={"comments": [
+                {"text": t, "createdBy": {"displayName": "Dev A"}, "createdDate": "2026-12-30T10:00:00Z"}
+                for t in self.items.get(i, {}).get("_comments", [])]})
         test = self._test_management(request, path, proj)
         if test is not None:
             return test

@@ -54,8 +54,18 @@ class RecordingSession:
                  headless: bool = False, credential_role: str | None = None,
                  playback: dict[str, Any] | None = None, files_dir: Path | None = None,
                  start_paused: bool = False, script_steps: int | None = None, insert_at: int | None = None,
-                 replace: int = 0, replay: Any = None, replay_to: int = 0) -> None:
+                 replace: int = 0, replay: Any = None, replay_to: int = 0, evidence_dir: Path | None = None) -> None:
         self.agent = agent
+        # 23.18.0 Guided Browser Testing: screenshots per step, URL changes, console errors and failed requests
+        self.evidence_dir = evidence_dir
+        self.evidence: list[dict[str, Any]] = []
+        self.console: list[dict[str, Any]] = []
+        self.network: list[dict[str, Any]] = []
+        self.navigation: list[dict[str, Any]] = []
+        self.validation: list[dict[str, Any]] = []
+        self._shots: list[tuple[str, int]] = []  # (reason, raw step index) taken by the recorder loop
+        self._seen_messages: set[str] = set()
+        self._last_map: list[int] = []
         self.files_dir = files_dir  # 23.3.17: files picked for an upload while recording
         self.converted: list[dict[str, Any]] = []
         self.run_id = run_id
@@ -274,6 +284,9 @@ class RecordingSession:
             else:
                 merge_step(self.steps, step)
             added = len(self.steps) > before
+        if added or (self.evidence_dir is not None and self.steps and self.steps[-1] is not step
+                     and step.get("action") == "fill"):
+            self._queue_shot("after " + str(step.get("action")))
         if added:
             t = step.get("target") or {}
             what = t.get("name") or t.get("text") or t.get("selector") or ""
@@ -589,6 +602,8 @@ class RecordingSession:
                     if page not in self._pages:
                         self._on_page(page)
                     page.goto(self.start_url, wait_until="domcontentloaded", timeout=60000)
+                    if self.evidence_dir is not None and self.recording:
+                        self._queue_shot("start of the test")
                     if self.replay and self.replay_to:
                         self._run_replay(page, act)
                     pushed, pushed_n = self._state_ver, 0
@@ -609,6 +624,8 @@ class RecordingSession:
                             if self._frame_pending:
                                 self._resolve_frames()
                             self._watch_loading()
+                            if self._shots:
+                                self._take_shots(page)
                             count = sum(len(s["steps"]) for s in self.segments)
                             if pushed != self._state_ver or pushed_n != count:
                                 pushed, pushed_n = self._state_ver, count
@@ -629,6 +646,11 @@ class RecordingSession:
                         self._resolve_frames()
                     except Exception:
                         pass
+                    if self.evidence_dir is not None:
+                        live = [p for p in context.pages if not p.is_closed()]
+                        if live:
+                            self._shots.append(("end of the test", self._step_index()))
+                            self._take_shots(live[-1])
                     context.close()
                     browser.close()
                 finally:
@@ -664,6 +686,105 @@ class RecordingSession:
         self._pages.append(page)
         page.on("download", self._on_download)
         page.on("dialog", self._on_dialog)  # 23.3.21
+        if self.evidence_dir is not None:
+            self._listen(page)
+
+    # ---- 23.18.0: evidence for Guided Browser Testing ------------------------------------------------------------
+
+    def _step_index(self) -> int:
+        """The recorded step the evidence belongs to: the last step of the segment being recorded."""
+        n = 0
+        for seg in self.segments[:-1]:
+            n += len(seg["steps"])
+        return max(0, n + len(self.steps) - 1)
+
+    def _queue_shot(self, reason: str) -> None:
+        if self.evidence_dir is None:
+            return
+        self._shots.append((reason, self._step_index()))
+
+    def _listen(self, page: Any) -> None:
+        from ..logging_setup import redact_text
+
+        def where() -> dict[str, Any]:
+            return {"at": now().isoformat(timespec="seconds"), "step": self._step_index()}
+
+        def on_console(msg: Any) -> None:
+            try:
+                if msg.type in ("error", "warning") and self.recording:
+                    self.console.append({**where(), "type": msg.type, "text": redact_text(str(msg.text))[:500]})
+            except Exception:
+                pass
+
+        def on_page_error(err: Any) -> None:
+            if self.recording:
+                self.console.append({**where(), "type": "pageerror", "text": redact_text(str(err))[:500]})
+
+        def on_failed(req: Any) -> None:
+            try:
+                if self.recording:
+                    self.network.append({**where(), "method": req.method, "url": _clean_url(req.url),
+                                         "failure": str(req.failure or "failed")[:200]})
+            except Exception:
+                pass
+
+        def on_response(resp: Any) -> None:
+            try:
+                if resp.status >= 400 and self.recording:
+                    self.network.append({**where(), "method": resp.request.method, "url": _clean_url(resp.url),
+                                         "status": resp.status})
+            except Exception:
+                pass
+
+        def on_nav(frame: Any) -> None:
+            try:
+                if frame.parent_frame is None and self.recording:
+                    url = _clean_url(frame.url)
+                    if not self.navigation or self.navigation[-1]["url"] != url:
+                        self.navigation.append({**where(), "url": url})
+                        if len(self.navigation) > 1:
+                            self._queue_shot("navigation to " + url[:120])
+            except Exception:
+                pass
+
+        page.on("console", on_console)
+        page.on("pageerror", on_page_error)
+        page.on("requestfailed", on_failed)
+        page.on("response", on_response)
+        page.on("framenavigated", on_nav)
+
+    def _take_shots(self, page: Any) -> None:
+        """Screenshots queued by the recorded actions, taken by the recorder loop (never inside a Playwright
+        callback). Password, token, OTP and card fields are masked; visible validation messages are read."""
+        shots, self._shots = self._shots, []
+        if self.evidence_dir is None or not shots:
+            return
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=3000)
+        except Exception:
+            pass
+        messages = _validation_messages(page, any(r.startswith(("after click", "after press")) for r, _ in shots))
+        new = [m for m in messages if m not in self._seen_messages]
+        self._seen_messages.update(messages)
+        taken: set[int] = set()
+        for reason, idx in shots:
+            if idx in taken and not reason.startswith(("end", "navigation")):
+                continue  # one screenshot per step and moment is enough
+            taken.add(idx)
+            name = f"step-{idx + 1:03d}-{len(self.evidence) + 1:03d}.png"
+            try:
+                page.screenshot(path=str(self.evidence_dir / name), mask=[page.locator(SENSITIVE_FIELDS)],
+                                animations="disabled", timeout=8000)
+            except Exception:
+                continue
+            item = {"file": name, "step": idx, "reason": reason, "url": _clean_url(page.url),
+                    "at": now().isoformat(timespec="seconds")}
+            if new:
+                item["validation"] = new
+                self.validation.append({"step": idx, "messages": new})
+                new = []
+            self.evidence.append(item)
 
     def _push_state(self, context: Any) -> None:
         with self._lock:
@@ -811,11 +932,12 @@ class RecordingSession:
             if not seg["raw"] and not seg["replace"]:
                 continue
             out.append({"at": seg["at"], "replace": seg["replace"], "url": seg["url"],
-                        "steps": self._convert(seg["raw"])})
+                        "steps": self._convert(seg["raw"]), "map": list(self._last_map)})
         return out
 
     def _convert(self, raw: list[dict[str, Any]]) -> list[Step]:
         out = []
+        self._last_map = []  # 23.18.0: raw step index -> converted step index (wait steps are added)
         # 23.3.17: a typed date or time becomes a rule (Current system date +/- N days, current time +/- N h/min),
         # measured from the moment it was typed, so the script still works on another day.
         for i, s in enumerate(raw):
@@ -842,6 +964,7 @@ class RecordingSession:
                 rule_label = date_rules.label(s.get("value"))
                 if rule_label and rule_label not in desc:
                     desc = f"{desc} ({rule_label})"
+            self._last_map.append(len(out))
             out.append(Step(action=s["action"], target=target, value=s.get("value"), description=desc,
                             original_value=s.get("original_value"), tab=s.get("tab"), semantic=s.get("semantic")))
             if s.get("_loads"):  # 23.11.0: the page loaded data after this action while recording
@@ -853,6 +976,40 @@ class RecordingSession:
     @property
     def active(self) -> bool:
         return not self._done.is_set()
+
+
+# 23.18.0: fields never visible in a guided-testing screenshot
+SENSITIVE_FIELDS = ('input[type=password], input[autocomplete*="cc-"], input[autocomplete="one-time-code"], '
+                    'input[name*="token" i], input[name*="secret" i], input[name*="otp" i], input[name*="cvv" i], '
+                    'input[id*="password" i], input[name*="password" i]')
+_VALIDATION_JS = r"""(submitted) => {
+  const out = [];
+  const seen = new Set();
+  const vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const add = (t) => { t = (t || '').replace(/\s+/g, ' ').trim(); if (t && t.length < 300 && !seen.has(t)) { seen.add(t); out.push(t); } };
+  document.querySelectorAll('[role=alert], [aria-live=assertive], [aria-live=polite], .error, .errors, .invalid-feedback, '
+    + '.validation-message, .field-error, .error-message, .alert, .toast, .notification, .help-block.error, '
+    + '[data-testid*=error i], [class*=error-text i]').forEach((e) => { if (vis(e)) add(e.innerText); });
+  const f = document.activeElement;  // a form submitted with an invalid field focuses it and shows its message
+  if (submitted && f && f.validationMessage && f.matches && f.matches(':invalid')) add(f.validationMessage);
+  return out.slice(0, 10);
+}"""
+
+
+def _validation_messages(page: Any, submitted: bool = False) -> list[str]:
+    try:
+        return [str(x) for x in page.evaluate(_VALIDATION_JS, submitted) or []]
+    except Exception:
+        return []
+
+
+def _clean_url(url: str | None) -> str:
+    """A URL without the values of secret-looking query parameters (token=..., code=..., password=...)."""
+    import re as _re
+
+    return _re.sub(r"(?i)([?&](?:access_token|id_token|token|code|password|pwd|secret|key|sig|signature|session)=)[^&#]*",
+                   r"\1***", str(url or ""))[:500]
 
 
 def _generated(el: Any, value: str) -> bool:

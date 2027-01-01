@@ -24,6 +24,11 @@ from ..design import testing_types
 # kind -> (title, agent id that does the work, gates, hard dependencies, soft "runs after")
 STEP_KINDS: dict[str, dict[str, Any]] = {
     "tfs_ready_stories": {"title": "Find the user stories ready for testing", "agent": "requirements", "gates": ()},
+    # 23.18.0 Requirement-Driven QA: change requests and defects as sources, analysis, strategy, guided testing, links
+    "work_items": {"title": "Retrieve the change requests and defects from TFS", "agent": "requirements", "gates": ()},
+    "analysis": {"title": "Analyse the requirements, acceptance criteria, impact and dependencies",
+                 "agent": "requirements", "gates": ()},
+    "strategy": {"title": "Create the test strategy", "agent": "test_planning", "gates": ()},
     "test_plan": {"title": "Create the sprint test plan and its test suites in TFS", "agent": "test_planning",
                   "gates": ("tfs_write",)},
     "test_cases": {"title": "Generate test cases from the acceptance criteria", "agent": "test_case_design", "gates": ()},
@@ -34,8 +39,12 @@ STEP_KINDS: dict[str, dict[str, Any]] = {
                    "agent": "automation_engineering", "gates": ()},
     "run_tests": {"title": "Run the automation scripts and capture evidence", "agent": "test_execution", "gates": ()},
     "guided": {"title": "Play back the guided (recorded) browser test", "agent": "manual_playback", "gates": ()},
+    "guided_testing": {"title": "Open guided browser testing for the test cases that cannot be automated",
+                       "agent": "guided_browser", "gates": ()},
     "defects": {"title": "Prepare draft bugs from the failures for your approval", "agent": "defect_intelligence",
                 "gates": ()},
+    "traceability": {"title": "Link the results to the work items in TFS and measure requirement coverage",
+                     "agent": "reporting", "gates": ("tfs_write",)},
     "performance": {"title": "Run the JMeter performance test", "agent": "jmeter_load", "gates": ()},
     "security": {"title": "Run the security assessment", "agent": "vulnerability_assessment", "gates": ()},
     "comparison": {"title": "Compare the two applications", "agent": "integration_comparison", "gates": ()},
@@ -47,8 +56,9 @@ ORDER = list(STEP_KINDS)
 HARD: dict[str, tuple[str, ...]] = {
     "test_cases": ("test_plan",), "save_cases": ("test_cases",), "test_data": ("save_cases",),
     "automation": ("save_cases",), "run_tests": ("automation",), "email": ("report",),
+    "strategy": ("analysis",), "guided_testing": ("save_cases",),
 }
-SOFT_AFTER_ALL = {"report", "defects"}  # run after every earlier step has finished, whatever its result
+SOFT_AFTER_ALL = {"report", "defects", "traceability"}  # run after every earlier step has finished, whatever its result
 GATE_TEXT = {
     "tfs_write": "writes to TFS",
     "external_email": "sends an email",
@@ -78,6 +88,23 @@ _W = {
                     r"أداء|اداء|تحميل|اختبار (ال)?ضغط|\bحمل\b"),
     "security": (r"\bsecurity\b|\bvulnerabilit(y|ies)\b|\bpenetration\b|\bowasp\b", r"\b(ال)?(أمن|امن)\w*|ثغرات"),
     "comparison": (r"\bcompar(e|ison|ing)\b|\bdifferences?\b.{0,30}\bbetween\b", r"مقارن"),
+    # 23.18.0
+    "work_items": (r"\bchange requests?\b|\bCRs?\s*#?\d+|\bCRs\b|\b(defect|bug)s?\s*#?\d{2,9}\b"
+                   r"|\b(resolved|fixed)\s+(defects|bugs)\b|\b(defects|bugs)\s+(that are\s+)?(ready|resolved|fixed)"
+                   r"|\b(re-?test|verify)\b.{0,20}\b(defects|bugs|fix|fixes)\b",
+                   r"طلب(ات)? (ال)?تغيير|(ال)?عيوب (ال)?محلولة"),
+    "analysis": (r"\banaly[sz](e|is|ing)\b.{0,40}\b(stor|requirement|acceptance|criteri|change|CRs?\b|work items?)"
+                 r"|\breview (each|the|all|every)\b.{0,40}\b(stor|requirement|acceptance|criteri|change|defect)"
+                 r"|\bimpact analysis\b|\b(analy[sz]e|identify|check) (the |its |their )?(impact|dependenc(y|ies))\b",
+                 r"تحليل (ال)?(متطلبات|قصص|معايير)"),
+    "strategy": (r"\btest(ing)? strateg(y|ies)\b", r"استراتيجي(ة|ه) (ال)?اختبار"),
+    "guided_testing": (r"\b(cannot|can't|can not|could not|couldn't)\s+be\s+automated\b|\bnot automatable\b"
+                       r"|\bguided browser testing\b|\bperform (the )?(test(s|ing)?|it) manually\b|\btest (it |them )?manually\b"
+                       r"|\brecord my (browser )?actions\b|\bmanual(ly)? guided\b",
+                       r"لا يمكن أتمتت|اختبار يدوي موجه"),
+    "traceability": (r"\blink (all|every|the|them|each)\b.{0,80}\b(to|with)\s+(the\s+)?(original\s+)?(user stor|requirement|work item|tfs|change|defect|cr\b)"
+                     r"|\btraceab\w*|\b(requirement )?coverage (matrix|report|dashboard)\b|\brequirement coverage\b",
+                     r"تتبع|ربط .{0,40}(القصص|المتطلبات)"),
     "report": (r"\b(generate|create|prepare|build|make|produce|compile|consolidate|write)\b[^.;]{0,30}\breports?\b"
                r"|\b(final|complete|full|consolidated|qa|test|summary)\s+reports?\b", r"تقرير|التقرير"),
     "email": (r"\be-?mail\b|\bmail (it|the report|me)\b|\bsend (it|the report)? ?to\b", r"بريد|ايميل|إيميل|أرسل|ارسل"),
@@ -232,7 +259,20 @@ def detect_kinds(text: str) -> list[str]:
     if "suites" in found:
         found.discard("suites")
         found.add("test_plan")
+    if "guided_testing" in found:
+        found.discard("guided")  # "guided browser testing ... record my actions": the tester records, not a playback
+        if "automation" in found and not _find("automation", _without(text, _GUIDED_ONLY)):
+            found.discard("automation")  # "the cases that cannot be automated" asks for no Playwright generation
+    if "work_items" in found and "defects" in found and not _find("defects", _without(text, _DEFECT_SOURCE)):
+        found.discard("defects")  # "defect 601", "resolved defects": work items to verify, not bugs to draft
     return [k for k in ORDER if k in found]
+
+
+_GUIDED_ONLY = (r"\b(cannot|can't|can not|could not|couldn't)\s+be\s+automated\b|\bnot automatable\b"
+                r"|\bguided browser (testing|automation)\b")
+_DEFECT_SOURCE = (r"\b(defects?|bugs?)\s*#?\d{2,9}\b|\b(resolved|fixed)\s+(defects|bugs)\b"
+                  r"|\b(defects|bugs)\s+(that are\s+)?(ready|resolved|fixed)\b|\b(re-?test|verify)\b.{0,20}\b(defects|bugs)\b"
+                  r"|\bchange requests?( and| or|,)? (defects|bugs)\b")
 
 
 def _without(text: str, pattern: str) -> str:
@@ -245,7 +285,7 @@ def is_mission(text: str, single_command: bool, in_session: bool = False) -> boo
     kinds = detect_kinds(text)
     if NAVIGATE_RE.match(text or "") and len(kinds) < 3:
         return False  # "go to guided browser automation", "show me the performance report": a page, not a plan
-    only_orchestrator = {"tfs_ready_stories", "email"} | ({"comparison"} if len(URL_RE.findall(text or "")) >= 2 else set())
+    only_orchestrator = {"tfs_ready_stories", "email", "work_items", "strategy", "traceability", "guided_testing"} | ({"comparison"} if len(URL_RE.findall(text or "")) >= 2 else set())
     if in_session and kinds and not single_command:
         return True  # "now create the test cases for those": a follow-up of the plan just run
     if single_command and len(kinds) < 2:
@@ -293,6 +333,19 @@ def build_plan(text: str, context: dict[str, Any] | None = None, *, self_email: 
         wanted.add("test_plan")  # the generated cases live in the suites of a sprint test plan
     if "email" in wanted and "report" not in wanted:
         wanted.add("report")
+    # 23.18.0 requirement-driven mode: the work items are analysed first, the cases come from that analysis
+    if wanted & {"work_items", "strategy", "guided_testing", "traceability"}:
+        wanted.add("analysis")
+    if "guided_testing" in wanted and not ctx.get("saved_case_ids") and "test_cases" not in wanted:
+        wanted |= {"test_cases", "save_cases"}
+        if not ctx.get("test_plan_id"):
+            wanted.add("test_plan")
+    if "analysis" in wanted and not (wanted & {"tfs_ready_stories", "work_items"}) and not stories \
+            and not (ctx.get("work_item_ids") or ctx.get("story_ids")):
+        wanted.add("tfs_ready_stories")
+    if "analysis" in wanted and "test_cases" in wanted:
+        wanted.add("save_cases")
+    cr_ids, defect_ids = _work_item_ids(text)
 
     for kind in ORDER:
         if kind not in wanted:
@@ -302,6 +355,26 @@ def build_plan(text: str, context: dict[str, Any] | None = None, *, self_email: 
                      review=bool(REVIEW_RE.search(text)) and len(wanted) > 1)
             if st.params.get("review"):
                 st.notes.append("The plan stops after this step so you can choose the stories; it goes on when you approve.")
+        elif kind == "work_items":
+            kinds_said = ([k for k, rx in (("cr", r"\bchange requests?\b|\bCRs?\b"), ("defect", r"\b(defects?|bugs?|fix(es)?)\b"))
+                           if re.search(rx, text, re.I)]) or ["cr", "defect"]
+            st = add(kind, sprint=None if (cr_ids or defect_ids) else (sprint or "@current"), kinds=kinds_said,
+                     ids=cr_ids + defect_ids)
+            st.title = ("Retrieve " + " and ".join({"cr": "the change requests", "defect": "the defects ready for verification"}[k]
+                                                   for k in kinds_said) + " from TFS"
+                        + (f" ({', '.join(('#' + str(i)) for i in cr_ids + defect_ids)})" if cr_ids or defect_ids else ""))
+        elif kind == "analysis":
+            st = add(kind)
+            st.notes.append("User stories: acceptance criteria. Change requests: new functionality and the regression "
+                            "areas. Defects: steps to reproduce, expected and actual result, related requirements.")
+        elif kind == "strategy":
+            add(kind, scope="item" if (cr_ids or defect_ids or stories) else "sprint")
+        elif kind == "guided_testing":
+            st = add(kind)
+            st.notes.append("You perform these tests in the SkyGuard browser; your actions, screenshots and the "
+                            "Playwright script are recorded and linked to the work item. The plan waits for you here.")
+        elif kind == "traceability":
+            add(kind)
         elif kind == "test_plan":
             st = add(kind, sprint=sprint or ("@current" if "tfs_ready_stories" in wanted else None), testing_types=types_said)
             if not st.params.get("sprint") and not ctx.get("test_plan_id"):
@@ -375,10 +448,16 @@ def build_plan(text: str, context: dict[str, Any] | None = None, *, self_email: 
     keys = {s.kind: s.key for s in steps}
     for s in steps:
         s.depends = [keys[d] for d in HARD.get(s.kind, ()) if d in keys]
-        if s.kind in ("test_plan", "test_cases") and "tfs_ready_stories" in keys:
+        if s.kind in ("test_plan", "test_cases") and "tfs_ready_stories" in keys and "analysis" not in keys:
             s.depends.append(keys["tfs_ready_stories"])
+        if s.kind in ("test_plan", "test_cases") and "analysis" in keys:
+            s.depends.append(keys["analysis"])
+        if s.kind == "analysis":
+            s.after = [keys[k] for k in ("tfs_ready_stories", "work_items") if k in keys]
+        if s.kind == "guided_testing":
+            s.after = [x.key for x in steps[:steps.index(s)] if x.kind in ("automation", "run_tests", "guided")]
         if s.kind == "defects":
-            s.after = [x.key for x in steps if x.kind in ("run_tests", "guided")]
+            s.after = [x.key for x in steps if x.kind in ("run_tests", "guided", "guided_testing")]
         elif s.kind in SOFT_AFTER_ALL or s.kind == "email":
             s.after = [x.key for x in steps[:steps.index(s)] if x.key not in s.depends]
         elif s.kind in ("performance", "security", "comparison"):
@@ -395,13 +474,17 @@ def build_plan(text: str, context: dict[str, Any] | None = None, *, self_email: 
         "gates": gates,
         "gate_labels": [GATE_TEXT.get(g, g) for g in gates],
         "questions": questions,
-        "context": {k: ctx.get(k) for k in ("sprint", "story_ids", "test_plan_id", "test_plan_name", "base_url")
-                    if ctx.get(k)},
+        "context": {k: ctx.get(k) for k in ("sprint", "story_ids", "test_plan_id", "test_plan_name", "base_url",
+                                            "work_item_ids") if ctx.get(k)},
         "sprint": sprint,
     }
 
 
-DELIVERABLE = {"tfs_ready_stories": "ready-for-testing user story list with TFS links", "test_plan": "TFS test plan and suites",
+DELIVERABLE = {"tfs_ready_stories": "ready-for-testing user story list with TFS links",
+               "work_items": "change requests and defects with TFS links",
+               "analysis": "requirement analysis (criteria, impact, dependencies, scenarios)",
+               "strategy": "test strategy (in the TFS test plan)", "guided_testing": "guided test cases with screenshots "
+               "and Playwright scripts", "traceability": "requirement coverage matrix and TFS test run results", "test_plan": "TFS test plan and suites",
                "test_cases": "test cases traced to acceptance criteria", "save_cases": "test cases in TFS",
                "test_data": "test data linked to test cases", "automation": "Playwright scripts linked to test cases",
                "run_tests": "execution results with screenshots and logs", "guided": "guided playback result",
@@ -434,6 +517,17 @@ def structured_prompt(text: str, steps: list[PlanStep], sprint: str | None, gate
     return "\n".join(lines)
 
 
+def _work_item_ids(text: str) -> tuple[list[int], list[int]]:
+    """ "CR 512", "change requests 512 and 513", "defect 778", "bugs #778, #779" -> ([512, 513], [778, 779])."""
+    def grab(pattern: str) -> list[int]:
+        out: list[int] = []
+        for m in re.finditer(pattern + r"\s*((?:#?\d{2,9}(?:\s*(?:,|and|&)\s*)?)+)", text or "", re.I):
+            out += [int(x) for x in re.findall(r"\d{2,9}", m.group(m.lastindex or 1))]
+        return list(dict.fromkeys(out))
+
+    return grab(r"\b(?:change requests?|CRs?)"), grab(r"\b(?:defects?|bugs?)")
+
+
 def _rows(text: str) -> int | None:
     m = re.search(r"\b(\d{1,2})\s+rows?\b", text, re.I)
     return int(m.group(1)) if m else None
@@ -461,6 +555,6 @@ def summary_line(plan: dict[str, Any]) -> str:
 
 AI_PLAN_SYSTEM = (
     "You split a QA manager's instruction into the QA steps it asks for. Allowed step kinds: "
-    + ", ".join(k for k in ORDER if k not in ("save_cases",))
+    + ", ".join(k for k in ORDER if k not in ("save_cases", "analysis"))
     + ". Use only kinds the instruction asks for, in any order. Reply with JSON only: {\"steps\": [\"kind\", ...]}."
 )

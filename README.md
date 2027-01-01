@@ -10,6 +10,14 @@ The platform is built in stages; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 It never displays sample or demo data: every number comes from your configured
 systems or from real runs.
 
+## Requirement-Driven QA and Guided Browser Testing
+
+User stories, change requests and defects from TFS are analysed (acceptance criteria, impact, reproduction steps),
+and SkyGuard creates the test strategy, test plan, suites, traceable test cases and synthetic test data in TFS, then
+measures coverage by acceptance criterion. Tests that cannot be automated are recorded by a tester in a real browser
+with a screenshot per step and become a validated Playwright script linked to the work item. One Voice Radar
+instruction runs it all after approval. See [docs/REQUIREMENT_DRIVEN_QA.md](docs/REQUIREMENT_DRIVEN_QA.md).
+
 ## Voice Radar: AI QA Orchestrator
 
 In the AI Voice Command Center the mic now writes what you say into the instruction box; you edit it and press Send.

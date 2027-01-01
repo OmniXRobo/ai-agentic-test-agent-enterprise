@@ -128,7 +128,7 @@ BASELINES = (*RELEASES, PATCH_VERSION)
 OCR_PACKAGES = ("rapidocr", "onnxruntime", "cv2", "numpy", "PIL")
 MSVC_DIR = "_msvc"  # Microsoft C++ runtime DLLs for the OCR worker (see ocr_worker._load_msvc)
 AGENT_SCHEMA = 3  # 23.15.0: app_secrets (an authorization code learned once, kept in the vault)
-MIGRATION_COUNT = 24  # 24: AI QA Orchestrator plans and their audit trail (missions, mission_audit)
+MIGRATION_COUNT = 25  # 24: AI QA Orchestrator plans (missions, mission_audit); 25: Requirement-Driven QA (reqqa_*)
 MARGIN_MB = 300
 
 

@@ -115,6 +115,7 @@ class AutomationService:
         self._exec_lock = ExecSlots(settings)  # 23.3.21: one run at a time unless parallel runs are allowed
         self.batch_stops: dict[str, threading.Event] = {}
         self.last_conversions: dict[str, list[dict[str, Any]]] = {}  # 23.3.17: dates made dynamic by the last recording
+        self.last_evidence: dict[str, dict[str, Any]] = {}  # 23.18.0: screenshots, console, network of a guided test
         self.last_summary: dict[str, list[str]] = {}  # 23.3.20: where the last recording put its steps
         # 23.11.0: editable Python tests; once edited, the saved Python is what runs and is downloaded
         from .python_scripts import PythonScripts
@@ -229,7 +230,7 @@ class AutomationService:
                         insert_at: int | None = None, browser: str = "chromium", headless: bool = False,
                         credential_role: str | None = None, test_case_id: str | None = None,
                         application: str | None = None, start_paused: bool | None = None, replace: int = 0,
-                        replay: bool = False) -> str:
+                        replay: bool = False, evidence_dir: Path | None = None, user_story_id: str | None = None) -> str:
         """23.3.20: Record more steps opens the browser without recording (start_paused defaults to True there);
         replace re-records that many steps from insert_at; replay plays the steps before insert_at first."""
         with self._lock:
@@ -246,8 +247,9 @@ class AutomationService:
                                        files_dir=self.scripts.root / "_recording" / run_id,
                                        start_paused=paused, script_steps=n, insert_at=at, replace=replace,
                                        replay=self._replayer(script, run_id) if replay_to else None,
-                                       replay_to=replay_to or 0)
+                                       replay_to=replay_to or 0, evidence_dir=evidence_dir)
             self.recordings[run_id] = {"session": session, "name": name, "append_to": append_to, "insert_at": insert_at,
+                                       "user_story_id": user_story_id,
                                        "browser": browser, "credential_role": credential_role,
                                        "test_case_id": test_case_id, "application": application, "start_url": start_url}
             session.start()
@@ -336,11 +338,17 @@ class AutomationService:
             script = Script(id=new_script_id(), name=rec["name"] or f"Recorded {rec['start_url']}", mode="guided",
                             base_url=rec["start_url"], browser=rec["browser"], steps=steps,
                             credential_role=rec["credential_role"], test_case_id=rec["test_case_id"],
-                            application=rec["application"])
+                            application=rec["application"], user_story_id=rec.get("user_story_id"))
             saved = self.scripts.save(script, reason=f"recorded ({run_id})")
         if session.files_dir is not None:
             self.scripts.adopt_files(saved.id, session.files_dir)
         self.last_conversions[saved.id] = session.converted
+        if session.evidence_dir is not None:  # 23.18.0 Guided Browser Testing: evidence per recorded step
+            self.last_evidence[saved.id] = {
+                "screenshots": list(session.evidence), "console": list(session.console),
+                "network": list(session.network), "navigation": list(session.navigation),
+                "validation": list(session.validation), "folder": str(session.evidence_dir),
+                "maps": [g.get("map") or [] for g in session.segment_steps()], "error": session.error}
         self.recordings.pop(run_id, None)
         return saved
 

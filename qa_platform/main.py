@@ -83,6 +83,9 @@ def create_app(paths: Paths | None = None, **runtime_options: Any) -> FastAPI:
     app.include_router(performance.router)
     app.include_router(defects.router)
     app.include_router(missions_api.router)  # 23.17.0: AI QA Orchestrator (Voice Radar plans)
+    from .api import reqqa as reqqa_api
+
+    app.include_router(reqqa_api.router)  # 23.18.0: Requirement-Driven QA and Guided Browser Testing
     app.include_router(voice.router)
     app.include_router(reports.router)
     app.include_router(ai_reports.router)  # 23.3.31

@@ -1091,6 +1091,78 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX IF NOT EXISTS ix_mission_audit ON mission_audit(mission_id, id);
     """,
+    # 23.18.0: Requirement-Driven QA (user stories, change requests, defects) and Guided Browser Testing sessions
+    """
+    CREATE TABLE IF NOT EXISTS reqqa_requirements (
+        project TEXT NOT NULL,
+        work_item_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT,
+        snapshot TEXT,
+        analysis TEXT,
+        analysed_at TEXT NOT NULL,
+        PRIMARY KEY (project, work_item_id)
+    );
+    CREATE TABLE IF NOT EXISTS reqqa_strategies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        doc TEXT NOT NULL,
+        plan_id INTEGER,
+        created_by TEXT,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_reqqa_strategies ON reqqa_strategies(project, scope_key, id);
+    CREATE TABLE IF NOT EXISTS reqqa_cases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project TEXT NOT NULL,
+        requirement_id INTEGER NOT NULL,
+        ref TEXT NOT NULL,
+        case_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL,
+        testing_type TEXT NOT NULL,
+        ac_ids TEXT,
+        body TEXT NOT NULL,
+        data TEXT,
+        automation_status TEXT NOT NULL DEFAULT 'not_automated',
+        not_automatable_reason TEXT,
+        execution_status TEXT NOT NULL DEFAULT 'not_run',
+        tfs_test_case_id INTEGER,
+        plan_id INTEGER,
+        suite_id INTEGER,
+        script_id TEXT,
+        last_run_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (project, requirement_id, case_key)
+    );
+    CREATE INDEX IF NOT EXISTS ix_reqqa_cases_tc ON reqqa_cases(tfs_test_case_id);
+    CREATE TABLE IF NOT EXISTS reqqa_guided (
+        id TEXT PRIMARY KEY,
+        project TEXT,
+        requirement_id INTEGER,
+        case_id INTEGER,
+        test_case_id INTEGER,
+        run_id TEXT,
+        script_id TEXT,
+        status TEXT NOT NULL,
+        start_url TEXT,
+        browser TEXT,
+        steps TEXT,
+        evidence TEXT,
+        console TEXT,
+        network TEXT,
+        script_file TEXT,
+        validation TEXT,
+        bug_draft_ids TEXT,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_reqqa_guided_req ON reqqa_guided(requirement_id, created_at);
+    """,
 ]
 
 

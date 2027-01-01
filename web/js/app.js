@@ -41,6 +41,7 @@ import { tfsIntegration, browserManager, auraMemory } from "./pages/preferences-
 import { mountModuleActions } from "./module-actions.js";
 import { secAssessment, secDiscovery, secScanning, secScenarios, secFindings, secRegression, secReports, secPreferences } from "./pages/security.js";
 import { fuseTesting, activemqTesting } from "./pages/integration-testing.js";
+import { requirementQa, guidedTesting } from "./pages/requirement-qa.js";
 
 // route -> { title, page }
 const NAV = [
@@ -55,6 +56,7 @@ const NAV = [
     ["tfs-explorer", "TFS Explorer", workItemPage({ category: null, explorer: true, createLabel: "New work item" })],
     ["user-stories", "User Stories", workItemPage({ category: "requirement", createLabel: "New user story" })],
     ["test-design", "AI Test Design", testDesign],
+    ["requirement-qa", "Requirement-Driven QA", requirementQa],
     ["acceptance-criteria", "Acceptance Criteria", workItemPage({ category: "requirement", focus: "acceptance_criteria" })],
     ["test-plans", "Test Plans", testPlans],
     ["test-suites", "Test Suites", testSuites],
@@ -64,6 +66,7 @@ const NAV = [
   ["Automation Studio", [
     ["ai-automation", "AI-Driven Automation", scriptStudio],
     ["guided-automation", "Guided Browser Automation", guidedAutomation],
+    ["guided-testing", "Guided Browser Testing & Playwright Recorder", guidedTesting],
     ["discovery", "Application Discovery & Update", discovery],
     ["hybrid-automation", "Hybrid Test Automation", hybridAutomation],
     ["api-testing", "API Testing", apiTesting],
@@ -173,7 +176,7 @@ const I = {
 };
 const ICON_BY_ROUTE = [
   [/^ops-agent|^ai-agent/, "bot"], [/^sec-/, "shield"], [/activemq-testing/, "queue"], [/fuse-testing/, "flow"],
-  [/command-center|voice/, "mic"], [/^dashboard|cmp-dashboard|analytics/, "grid"], [/workflow/, "flow"], [/notif/, "bell"],
+  [/requirement-qa/, "check"], [/guided-testing/, "play"], [/command-center|voice/, "mic"], [/^dashboard|cmp-dashboard|analytics/, "grid"], [/workflow/, "flow"], [/notif/, "bell"],
   [/history|schedul|perf-schedules/, "clock"], [/test-data|perf-data|cmp-import|cmp-extract/, "data"],
   [/discovery|cmp-discovery|explorer|investigation/, "search"], [/test-|stories|acceptance|plans|suites/, "check"],
   [/automation/, "bot"], [/perf-live|perf-load|perf-stress|perf-spike|perf-soak/, "gauge"], [/perf-/, "play"],
