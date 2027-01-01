@@ -31,6 +31,9 @@ export const voice = {
   following: false, // the next sentence is taken without the wake name (after "<name>." alone or a question)
   handsFree: false, // 23.15.0: "Listen always": every sentence is a command, no name and no button
   muted: false, // microphone muted for this browser session (wake listening stays enabled)
+  // 23.17.0 AI QA Orchestrator: the plan of this conversation (waiting for approval, running or finished)
+  mission: null,
+  dictating: false, // the microphone is writing into the instruction box (nothing is sent until Send)
 };
 
 function emit() {
@@ -48,14 +51,27 @@ function setStatus(status) {
   emit();
 }
 
-export const conversationId = (() => {
-  const make = () => `conv-${(crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/[^\w-]/g, "").slice(0, 40)}`;
+const makeConversation = () => `conv-${(crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/[^\w-]/g, "").slice(0, 40)}`;
+export let conversationId = (() => {
   try {
     let id = sessionStorage.getItem("qa.voice.conversation");
-    if (!id) { id = make(); sessionStorage.setItem("qa.voice.conversation", id); }
+    if (!id) { id = makeConversation(); sessionStorage.setItem("qa.voice.conversation", id); }
     return id;
-  } catch { return make(); }
+  } catch { return makeConversation(); }
 })();
+
+/** 23.17.0: start a new QA session (a new conversation: no sprint, stories, plan or scripts carried over). */
+export function newSession() {
+  conversationId = makeConversation();
+  try { sessionStorage.setItem("qa.voice.conversation", conversationId); } catch { /* private window */ }
+  voice.log = [];
+  voice.pending = null;
+  voice.mission = null;
+  voice.executing = null;
+  voice.task = null;
+  emit();
+  return conversationId;
+}
 
 export async function loadSettings(force = false) {
   if (!voice.settings || force) {
@@ -297,7 +313,9 @@ export async function sendCommand(text, source = "typed") {
     if (r.command_id) { answered.add(r.command_id); if (answered.size > 200) answered.delete(answered.values().next().value); }
     voice.pending = r.context?.pending || null;
     const line = replyLine(r);
-    voice.log.push({ who: "agent", text: line, kind: r.status, choices: Array.isArray(r.choices) ? r.choices : null });
+    if (r.mission) voice.mission = r.mission;
+    voice.log.push({ who: "agent", text: line, kind: r.status, choices: Array.isArray(r.choices) ? r.choices : null,
+      mission: r.mission && r.mission.status === "awaiting_approval" ? r.mission.id : null });
     if (r.navigate && r.verify && r.status === "completed") {
       // Acknowledge, open the page, and only then treat it as done: a page that fails to load is reported.
       speak(line);
@@ -363,9 +381,38 @@ subscribe((change) => {
   onTaskEvent(change.event);
 });
 
+// 23.17.0: every change of this conversation's plan refreshes it (one request, at most every 300 ms)
+let missionTimer = null;
+export function refreshMission(id = voice.mission?.id) {
+  if (!id) return Promise.resolve(null);
+  clearTimeout(missionTimer);
+  return new Promise((resolve) => {
+    missionTimer = setTimeout(async () => {
+      try { voice.mission = (await api(`/api/voice/missions/${encodeURIComponent(id)}`)).mission; emit(); resolve(voice.mission); }
+      catch { resolve(null); }
+    }, 300);
+  });
+}
+subscribe((change) => {
+  if (change.type !== "event" || !String(change.event.name || "").startsWith("mission.")) return;
+  const d = change.event.details || {};
+  if (d.conversation_id !== conversationId || !d.mission_id) return;
+  if (!voice.mission || voice.mission.id !== d.mission_id) voice.mission = { id: d.mission_id, status: d.mission_status, steps: [] };
+  voice.mission.status = d.mission_status || voice.mission.status;
+  refreshMission(d.mission_id);
+});
+
 function onTaskEvent(event) {
   const d = event.details || {};
   const name = event.name;
+  if (name.startsWith("mission.")) {
+    const final = name === "mission.completed" || name === "mission.failed";
+    voice.log.push({ who: "agent", text: d.speak, kind: name === "mission.failed" ? "failed" : final ? "completed" : "progress" });
+    speak(d.speak);
+    if (final && ["executing", "idle", "completed", "failed"].includes(voice.status)) setStatus(name === "mission.failed" ? "failed" : "completed");
+    emit();
+    return;
+  }
   const done = name === "voice.command.completed" || name === "voice.command.failed";
   voice.log.push({ who: "agent", text: d.speak, kind: name === "voice.command.failed" ? "failed" : done ? "completed" : "progress" });
   speak(d.speak);
@@ -441,6 +488,89 @@ export async function listen() {
   if (!text) { setStatus("idle"); return null; }
   ackTone(s);
   return sendCommand(text, "speech");
+}
+
+const SEND_WORDS = /^(send|send it|send now|submit|أرسل|ارسل|إرسال|ارسال)[.!]?$/i;
+
+/**
+ * 23.17.0 Dictation for the Command Center: the microphone writes into the instruction box, sentence after sentence,
+ * until the mic is pressed again, the "send" word is said alone, or nothing is said for a while. Nothing is sent or
+ * executed here: the person reads and edits the text, then presses Send. onText(text, final) receives each sentence;
+ * resolves with {sent: true} when the person said "send".
+ */
+let dictation = null; // {stop: () => void} while dictate() runs
+
+/** 23.17.0: end dictation; the sentence being spoken is still written into the box. */
+export function stopDictation() { if (dictation) dictation.stop(); }
+
+export async function dictate(onText, { quietMs = 15000 } = {}) {
+  if (dictation) { dictation.stop(); return { stopped: true }; }
+  if (active) active.cancel?.();
+  const s = await loadSettings();
+  voice.error = null;
+  if (voice.speaking) stopSpeaking();
+  if (s.voice_enabled === false || s.stt_engine === "off") throw new Error("Voice input is off. Turn it on under Voice & Command Agent, or type the instruction.");
+  let stopAll = false, said = false;
+  dictation = { stop: () => { stopAll = true; active?.stop(); } };
+  voice.dictating = true;
+  emit();
+  try {
+    await quietMic(300);
+    if (s.stt_engine === "browser") return await dictateBrowser(s, onText, () => stopAll, (fn) => { dictation.stop = () => { stopAll = true; fn(); }; });
+    if (s.stt_engine !== "local" && s.stt_engine !== "builtin") throw new Error("Choose a speech recognition engine under Voice & Command Agent.");
+    const stream = await openMic();
+    // a long instruction has natural pauses: a sentence ends after a longer silence than a short command
+    const ds = { ...s, end_silence_ms: Math.max(1200, Number(s.end_silence_ms) || 700) };
+    try {
+      while (!stopAll) {
+        const text = (await captureAndTranscribe(stream, ds, { maxMs: 45000, noSpeechMs: quietMs, isCancelled: () => stopAll })).trim();
+        if (!text) break; // nothing said for a while: dictation ends
+        if (SEND_WORDS.test(text)) { said = true; break; }
+        onText(text, true);
+      }
+    } finally { stream.getTracks().forEach((t) => t.stop()); }
+  } catch (err) {
+    voice.error = err.message;
+    setStatus("failed");
+    throw err;
+  } finally {
+    dictation = null;
+    voice.dictating = false;
+    voice.level = 0;
+    active = null;
+    if (voice.status === "listening" || voice.status === "transcribing") setStatus("idle");
+    emit();
+  }
+  return { sent: said };
+}
+
+function dictateBrowser(s, onText, stopped, setStop) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return Promise.reject(new Error("This browser has no speech recognition. Use the built-in offline recognizer instead."));
+  return new Promise((resolve, reject) => {
+    const rec = new SR();
+    rec.lang = s.language && s.language !== "auto" ? s.language : "en";
+    rec.continuous = true;
+    rec.interimResults = true;
+    let said = false;
+    rec.onresult = (e) => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript.trim();
+        if (e.results[i].isFinal) {
+          if (SEND_WORDS.test(t)) { said = true; rec.stop(); return; }
+          onText(t, true);
+        } else onText(t, false);
+      }
+    };
+    rec.onerror = (e) => { active = null; if (e.error === "not-allowed") voice.micError = "Microphone access is blocked for this page."; reject(new Error(`Speech recognition error: ${e.error}`)); };
+    rec.onend = () => { active = null; micTone(false, s); resolve({ sent: said }); };
+    active = { stop: () => rec.stop(), cancel: () => rec.abort() };
+    setStop(() => rec.stop());
+    if (stopped()) return resolve({ sent: false });
+    setStatus("listening");
+    micTone(true, s);
+    rec.start();
+  });
 }
 
 function listenBrowser(s) {

@@ -414,7 +414,27 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 .cockpit .vmsg.agent .vwho { color: var(--hud); }
 .ck-empty { color: var(--muted); margin: 0; }
 .ck-typed { flex-wrap: nowrap; }
-.ck-typed input { flex: 1; min-width: 0; }
+.ck-typed input, .ck-typed textarea { flex: 1; min-width: 0; }
+/* 23.17.0 AI QA Orchestrator: editable instruction box, plan card and live plan panel */
+.ck-typed { align-items: flex-start; }
+.ck-typed textarea { resize: vertical; min-height: 2.6em; max-height: 260px; font: inherit; line-height: 1.4; }
+.ck-sendcol { display: flex; flex-direction: column; gap: 4px; }
+.mp-card, .mp-live { border: 1px solid var(--line, #2a3a4a); border-radius: 8px; padding: 10px 12px; margin: 8px 0; background: rgba(0, 0, 0, .18); }
+.mp-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.mp-said { font-style: italic; margin: 4px 0 8px; opacity: .85; }
+.mp-steps { margin: 0 0 8px 1.1em; padding: 0; }
+.mp-step { margin: 4px 0; list-style: none; }
+.mp-step small { display: block; margin-left: 1.2em; }
+.mp-gates, .mp-q { margin: 6px 0; }
+.mp-email input { width: 18em; max-width: 100%; }
+.mp-review { margin: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+.mp-story small { display: block; margin-left: 1.6em; }
+.mp-prompt pre { white-space: pre-wrap; max-height: 240px; overflow: auto; font-size: 12px; }
+.mp-chain { flex-wrap: wrap; margin: 6px 0; }
+.mp-chain .hop.warn { border-color: #d9a400; color: #ffd24a; }
+.mp-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.mp-table th, .mp-table td { text-align: left; padding: 4px 6px; border-top: 1px solid var(--line, #2a3a4a); vertical-align: top; }
+.mp-summary { margin: 8px 0; }
 .ck-prompt { color: var(--hud); font-weight: 700; }
 .cockpit .chip { border-radius: 2px; background: rgba(56, 214, 255, .06); border-color: var(--border); color: var(--text); font-family: inherit; font-size: 12px; }
 .cockpit .chip:hover { border-color: var(--hud); color: var(--hud); }

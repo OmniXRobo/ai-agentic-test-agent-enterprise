@@ -199,6 +199,16 @@ def build_runtime(
     performance.start()
     rt.perf_scheduler.start()
     _final_patch(rt, ai_transport)
+    # 23.17.0: the AI QA Orchestrator behind Voice Radar (plans for approval, run by the existing agents)
+    from .voice.mission import MissionService
+
+    voice.missions = MissionService(voice, rt)
+    try:
+        n = voice.missions.recover()
+        if n:
+            log.info(f"{n} QA plan(s) were interrupted by the last shutdown; Resume continues them")
+    except Exception as exc:  # noqa: BLE001 - SkyGuard starts; the Command Center says why plans cannot run
+        log.warning(f"Could not check interrupted QA plans: {exc}")
     return rt
 
 

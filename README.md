@@ -10,6 +10,15 @@ The platform is built in stages; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 It never displays sample or demo data: every number comes from your configured
 systems or from real runs.
 
+## Voice Radar: AI QA Orchestrator
+
+In the AI Voice Command Center the mic now writes what you say into the instruction box; you edit it and press Send.
+A QA instruction such as "check TFS for the stories of this sprint that are ready for testing, create the test plan,
+test cases and automation, run them, run a load test and email me the report" (English or Arabic) becomes a plan card
+that names the existing agent for each step and the approvals it needs. After you approve (button or "yes") the steps
+run one by one with live status, Pause / Resume / Cancel / Retry, an audit trail and a QA report. Bugs stay drafts and
+no email address is invented. See [docs/VOICE_QA_ORCHESTRATOR.md](docs/VOICE_QA_ORCHESTRATOR.md).
+
 ## Version 23.3.35: Edge for tests and the dashboard, a steady top bar
 
 Play, Run selected and new recordings open in the browser chosen under Settings > Preferences > Browser for tests

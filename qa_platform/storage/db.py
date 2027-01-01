@@ -1059,6 +1059,38 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX IF NOT EXISTS ix_email_outbox_subject ON email_outbox(subject_kind, subject_id);
     """,
+    # 23.17.0: AI QA Orchestrator plans (Voice Radar) and their audit trail
+    """
+    CREATE TABLE IF NOT EXISTS missions (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        english TEXT,
+        language TEXT,
+        source TEXT,
+        status TEXT NOT NULL,
+        plan TEXT,
+        steps TEXT,
+        context TEXT,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        approved_by TEXT,
+        approved_at TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        summary TEXT
+    );
+    CREATE INDEX IF NOT EXISTS ix_missions_conversation ON missions(conversation_id, created_at);
+    CREATE TABLE IF NOT EXISTS mission_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mission_id TEXT NOT NULL,
+        at TEXT NOT NULL,
+        actor TEXT,
+        action TEXT NOT NULL,
+        detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS ix_mission_audit ON mission_audit(mission_id, id);
+    """,
 ]
 
 

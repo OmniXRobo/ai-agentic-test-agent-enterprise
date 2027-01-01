@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .api import opsagent as opsagent_api
 from .api import agent_simple as agent_simple_api
+from .api import missions as missions_api
 from .api import ai_reports, app_control, aura as aura_api, auth as auth_api, automation, core, defects, design, guard, knowledge, perf_schedules, performance, reports, schedules, setup, studio, tfs, voice
 from .config import WEB_ROOT, Paths
 from .errors import install_error_handlers
@@ -81,6 +82,7 @@ def create_app(paths: Paths | None = None, **runtime_options: Any) -> FastAPI:
     app.include_router(perf_schedules.router)  # 23.3.29: before /api/performance/{...} catch-alls
     app.include_router(performance.router)
     app.include_router(defects.router)
+    app.include_router(missions_api.router)  # 23.17.0: AI QA Orchestrator (Voice Radar plans)
     app.include_router(voice.router)
     app.include_router(reports.router)
     app.include_router(ai_reports.router)  # 23.3.31
