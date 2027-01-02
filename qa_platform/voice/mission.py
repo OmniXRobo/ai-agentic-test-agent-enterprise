@@ -173,6 +173,7 @@ class MissionService:
 
     def _context(self, conv: Conversation) -> dict[str, Any]:
         return {"sprint": conv.sprint, "story_ids": list(getattr(conv, "story_ids", []) or []),
+                "work_item_ids": list(getattr(conv, "work_item_ids", []) or []),
                 "test_plan_id": conv.test_plan_id, "test_plan_name": conv.test_plan_name, "base_url": conv.base_url,
                 "saved_case_ids": list(conv.saved_case_ids), "script_ids": list(conv.script_ids)}
 
@@ -572,6 +573,8 @@ class MissionService:
         return self._sprint(m, conv, said or "@current")
 
     def _step_test_plan(self, m, step, conv, progress):
+        if self._reqqa(m):
+            return self._reqqa_test_plan(m, step, conv, progress)
         sp = self._iteration(m, conv, step["params"].get("sprint"))
         project = self.rt.tfs.profile()["project"]
         name = plan_name(project, sp["path"])
@@ -614,6 +617,8 @@ class MissionService:
         return plan
 
     def _step_test_cases(self, m, step, conv, progress):
+        if self._reqqa(m):
+            return self._reqqa_test_cases(m, step, conv, progress)
         plan = self._plan_for(m, conv)
         if not self.rt.ai.config()["base_url"]:
             raise QAError("AI_NOT_CONFIGURED", "test case generation needs the On-Premise AI, and no AI server is configured")
@@ -669,6 +674,8 @@ class MissionService:
                 "result": {"runs": runs, "totals": totals, "failures": failures, "existing": existing}}
 
     def _step_save_cases(self, m, step, conv, progress):
+        if self._reqqa(m):
+            return self._reqqa_save_cases(m, step, conv, progress)
         if not conv.case_runs and conv.saved_case_ids:
             return {"say": f"The {_n(len(conv.saved_case_ids), 'existing test case')} are already in TFS.",
                     "result": {"ids": list(conv.saved_case_ids)}}
@@ -690,6 +697,9 @@ class MissionService:
         from .commands_automation import MAX_CASES
 
         ids = list(conv.saved_case_ids)
+        if not ids and self._reqqa(m) and self._reqqa_ids(m):
+            return {"say": "None of the saved test cases can be automated; they are left for guided browser testing.",
+                    "result": {"script_ids": []}}
         if not ids:
             raise QAError("MISSION_NO_CASES", "there are no saved test cases to automate")
         if step["params"].get("base_url"):
@@ -712,7 +722,15 @@ class MissionService:
             scripts += list(conv.script_ids)
             lines.append(say)
         conv.script_ids = list(dict.fromkeys(scripts))
-        return {"say": " ".join(lines), "link": link, "result": {"script_ids": conv.script_ids, "base_url": base_url}}
+        say = " ".join(lines)
+        result: dict[str, Any] = {"script_ids": conv.script_ids, "base_url": base_url}
+        if self._reqqa(m):
+            marked = self.rt.reqqa.mark_generation(self._reqqa_ids(m))
+            result["not_generated"] = marked["not_generated"]
+            if marked["not_generated"]:
+                say += (f" {_n(len(marked['not_generated']), 'test case')} got no script; they go to guided browser "
+                        "testing with their manual steps kept.")
+        return {"say": say, "link": link, "result": result}
 
     def _step_run_tests(self, m, step, conv, progress):
         sids = list(conv.script_ids)
@@ -736,6 +754,8 @@ class MissionService:
         m["context"].setdefault("failed_runs", [])
         m["context"]["failed_runs"] += [r["run_id"] for r in runs if r.get("run_id") and r["status"] != "PASSED"]
         say = f"{_n(len(sids), 'script')} ran: {passed} passed and {failed} failed. Screenshots and logs are saved as evidence."
+        if self._reqqa(m):
+            self.rt.reqqa.sync_results(self._reqqa_ids(m))
         return {"say": say, "link": "#/history", "result": {"runs": runs, "passed": passed, "failed": failed}}
 
     def _step_guided(self, m, step, conv, progress):
@@ -795,6 +815,175 @@ class MissionService:
         if errors:
             say += " Not analysed: " + "; ".join(errors[:3]) + "."
         return {"say": say, "link": "#/defect-review", "result": {"drafts": drafts, "errors": errors}}
+
+    # ---- requirement-driven QA (23.18.0): user stories, change requests and defects --------------------------------
+
+    @staticmethod
+    def _reqqa(m: dict[str, Any]) -> bool:
+        return any(s["kind"] == "analysis" and s["status"] != "skipped" for s in m["steps"])
+
+    @staticmethod
+    def _reqqa_ids(m: dict[str, Any]) -> list[int]:
+        return [int(i) for i in m["context"].get("reqqa_ids") or []]
+
+    def _step_work_items(self, m, step, conv, progress):
+        p = step["params"]
+        ids = [int(i) for i in p.get("ids") or []]
+        kinds = list(p.get("kinds") or ["cr", "defect"])
+        if ids:
+            progress("Reading " + ", ".join(f"#{i}" for i in ids) + " from TFS.")
+            res = self.rt.reqqa.find(ids=ids)
+        else:
+            sp = self._sprint(m, conv, p.get("sprint"))
+            progress(f"Reading the change requests and defects of {sp['name']} from TFS.")
+            res = self.rt.reqqa.find(sprint=sp["name"], kinds=kinds)
+        items = [i for i in res["ready"] if i["kind"] in kinds or ids]
+        conv.work_item_ids = list(dict.fromkeys([*getattr(conv, "work_item_ids", []), *[int(i["id"]) for i in items]]))
+        m["context"]["work_item_ids"] = conv.work_item_ids
+        by = {k: [i for i in items if i["kind"] == k] for k in ("story", "cr", "defect")}
+        parts = [_n(len(v), w) for k, w in (("story", "user story"), ("cr", "change request"), ("defect", "defect"))
+                 if (v := by[k])]
+        say = ("Found " + ", ".join(parts) + " to test: " + ", ".join(f"#{i['id']} {i.get('title') or ''}".strip()
+                                                                      for i in items[:6])
+               + ("" if len(items) <= 6 else f" and {len(items) - 6} more") + ".") if items else \
+            "No change request or defect is ready for testing."
+        return {"say": say, "result": {"items": items, "sprint": (res.get("sprint") or {}).get("name")},
+                "link": "#/requirement-qa?ids=" + ",".join(str(i["id"]) for i in items)}
+
+    def _step_analysis(self, m, step, conv, progress):
+        ids = list(dict.fromkeys([int(i) for i in [*(getattr(conv, "story_ids", None) or []),
+                                                   *(m["context"].get("work_item_ids") or [])]]))
+        if not ids:
+            raise QAError("MISSION_NO_STORIES", "there are no user stories, change requests or defects to analyse")
+        scope = "sprint" if m["context"].get("sprint") and len(ids) > 1 else "item"
+        analyses = self.rt.reqqa.analyze(ids, scope=scope, progress=progress)
+        m["context"]["reqqa_ids"] = ids
+        m["context"]["reqqa_scope"] = scope
+        crit = sum(len(a["requirement"]["criteria"]) for a in analyses)
+        cases = sum(len(a["cases"]) for a in analyses)
+        manual = sum(1 for a in analyses for c in a["cases"] if not c.get("automatable"))
+        missing = [f"{a['requirement']['ref']}: {', '.join(a['requirement']['missing'])}" for a in analyses
+                   if a["requirement"].get("missing")]
+        kinds = {}
+        for a in analyses:
+            kinds[a["requirement"]["kind_label"]] = kinds.get(a["requirement"]["kind_label"], 0) + 1
+        say = (f"Analysed {', '.join(f'{n} {k}' for k, n in kinds.items())}: {_n(crit, 'acceptance criterion')} "
+               f"and {_n(cases, 'test scenario')} ({manual} need a person)." )
+        say = say.replace("criterions", "criteria")
+        if missing:
+            say += " Missing information: " + "; ".join(missing[:4]) + "."
+        return {"say": say, "link": "#/requirement-qa?ids=" + ",".join(map(str, ids)),
+                "result": {"ids": ids, "criteria": crit, "scenarios": cases, "manual": manual, "missing": missing,
+                           "items": [{"id": a["requirement"]["id"], "ref": a["requirement"]["ref"],
+                                      "kind": a["requirement"]["kind"], "types": a.get("testing_types"),
+                                      "cases": len(a["cases"])} for a in analyses]}}
+
+    def _step_strategy(self, m, step, conv, progress):
+        ids = self._reqqa_ids(m)
+        if not ids:
+            raise QAError("MISSION_NO_STORIES", "nothing was analysed, so there is no scope for a test strategy")
+        sp = m["context"].get("sprint")
+        scope = m["context"].get("reqqa_scope") or "item"
+        doc = self.rt.reqqa.strategy(ids, scope=scope, scope_label=sp["name"] if sp and scope == "sprint" else None,
+                                     progress=progress)
+        m["context"]["strategy_id"] = doc["id"]
+        types = ", ".join(t["name"] for t in doc["testing_types"])
+        return {"say": f"Test strategy ready for {doc['scope_label']}: {types}. {_n(len(doc['risks']), 'risk')} "
+                       "identified; it goes into the test plan's description.",
+                "link": f"#/requirement-qa?strategy={doc['id']}", "result": {"strategy_id": doc["id"]}}
+
+    def _reqqa_test_plan(self, m, step, conv, progress):
+        ids = self._reqqa_ids(m)
+        sp = m["context"].get("sprint")
+        name = plan_name(self.rt.tfs.profile()["project"], sp["path"]) if sp else None
+        res = self.rt.reqqa.plan_and_suites(ids, plan_id=m["context"].get("reqqa_plan_id") or conv.test_plan_id if not sp
+                                            else None, plan_name=name, iteration=sp["path"] if sp else None,
+                                            strategy_id=m["context"].get("strategy_id"), progress=progress)
+        saved = self.voice._plan_by_id(res["plan_id"], fresh=True)
+        if not saved:
+            raise QAError("PLAN_NOT_VERIFIED", f"TFS did not list test plan {res['plan_id']} after creating it")
+        self.voice._focus_plan(conv, saved)
+        m["context"]["test_plan"] = {"id": saved["id"], "name": saved["name"]}
+        m["context"]["reqqa_plan_id"] = saved["id"]
+        new = sum(1 for s in res["suites"] if s.get("created"))
+        head = (f"Test plan {saved['name']} ({saved['id']}) was created" if res["created"] else
+                f"Test plan {saved['name']} ({saved['id']}) already existed, so it is reused")
+        return {"say": f"{head}, with {_n(len(res['suites']), 'suite')} ({new} new) by business functionality and "
+                       "objective: " + ", ".join(s["name"] for s in res["suites"]) + ".",
+                "link": f"#/test-plans?id={saved['id']}", "result": res}
+
+    def _reqqa_test_cases(self, m, step, conv, progress):
+        ids = self._reqqa_ids(m)
+        progress("Checking the test cases against every acceptance criterion.")
+        rows, uncovered = [], []
+        for rid in ids:
+            a = self.rt.reqqa.analysis_of(rid)
+            cs = self.rt.reqqa.cases(rid)
+            traced = {ac for c in cs for ac in c["ac_ids"]}
+            uncovered += [f"{a['requirement']['ref']} {c['id']}" for c in a["requirement"]["criteria"] if c["id"] not in traced]
+            rows.append((a["requirement"]["ref"], len(cs)))
+        total = sum(n for _, n in rows)
+        say = (f"{_n(total, 'test case')} written with steps, expected results, test data and priority: "
+               + ", ".join(f"{n} for {r}" for r, n in rows) + ". Each is traced to the acceptance criteria it checks.")
+        if uncovered:
+            say += " Not covered (no testable statement): " + ", ".join(uncovered[:6]) + "."
+        return {"say": say, "link": "#/requirement-qa?ids=" + ",".join(map(str, ids)),
+                "result": {"total": total, "uncovered": uncovered}}
+
+    def _reqqa_save_cases(self, m, step, conv, progress):
+        ids = self._reqqa_ids(m)
+        res = self.rt.reqqa.save_cases(ids, plan_id=m["context"].get("reqqa_plan_id"), progress=progress)
+        conv.saved_case_ids = self.rt.reqqa.saved_case_ids(ids, automatable_only=True)
+        m["context"]["all_case_ids"] = self.rt.reqqa.saved_case_ids(ids)
+        if not res["test_case_ids"] and res["failed"]:
+            raise QAError("MISSION_NOT_SAVED", "; ".join(f["error"] for f in res["failed"][:3]))
+        say = (f"{_n(len(res['created']), 'test case')} created in TFS and {len(res['reused'])} existing reused, each "
+               "linked (Tested By) to its work item and added to its suite.")
+        if res["failed"]:
+            say += f" {len(res['failed'])} could not be saved: " + "; ".join(f["error"] for f in res["failed"][:2]) + "."
+        return {"say": say, "result": {"ids": m["context"]["all_case_ids"], "automatable": list(conv.saved_case_ids),
+                                       "created": len(res["created"]), "reused": len(res["reused"])}}
+
+    def _step_guided_testing(self, m, step, conv, progress):
+        ids = self._reqqa_ids(m)
+        todo = self.rt.reqqa.manual_cases(ids)
+        if not todo:
+            return {"say": "No test case needs guided browser testing: every one can be automated with Playwright.",
+                    "result": {"cases": []}}
+        done = {g["case_id"] for rid in ids for g in self.rt.guided_testing.list(rid) if g["status"] == "approved"}
+        left = [c for c in todo if c["id"] not in done]
+        step["link"] = f"#/guided-testing?ids={','.join(map(str, ids))}"
+        if left:
+            self._save(m)
+            raise _NeedsYou(f"{_n(len(left), 'test case')} cannot be automated: " + ", ".join(c["title"] for c in left[:4])
+                            + ("" if len(left) <= 4 else f" and {len(left) - 4} more")
+                            + ". Open Guided Browser Testing, record each one in the browser and approve it; then press "
+                              "Retry on this step.")
+        return {"say": f"{_n(len(todo), 'guided test')} recorded and approved, with step screenshots and Playwright "
+                       "scripts linked in TFS.", "link": step["link"],
+                "result": {"cases": [c["id"] for c in todo]}}
+
+    def _step_traceability(self, m, step, conv, progress):
+        ids = self._reqqa_ids(m)
+        if not ids:
+            raise QAError("MISSION_NO_STORIES", "nothing was analysed, so there is nothing to trace")
+        res = self.rt.reqqa.traceability(ids, title=f"SkyGuard requirement run {m['id']}", progress=progress)
+        t = res["coverage"]["totals"]
+        say = (f"Requirement coverage is {t['coverage']}% ({t['covered_criteria']} of {t['criteria']} acceptance "
+               f"criteria have a test case); {t['covered_requirements']} of {t['requirements']} work items are fully "
+               f"covered. Automation coverage {t['automation_coverage']}%. Results: {t['passed']} passed, {t['failed']} "
+               f"failed, {t['not_run']} not run.")
+        runs = res["published"].get("runs") or []
+        if runs:
+            say += f" {_n(res['results'], 'result')} recorded in TFS test run " + ", ".join(str(r.get("id")) for r in runs) + "."
+        if res["published"].get("errors"):
+            say += " Not recorded in TFS: " + "; ".join(map(str, res["published"]["errors"][:2])) + "."
+        verdicts = self.rt.reqqa.verify_defects(ids)
+        if verdicts:
+            say += " Defects: " + "; ".join(f"{v['ref']} {v['say']}" for v in verdicts) + \
+                   ". Their TFS state is not changed: close them through your workflow."
+        return {"say": say, "link": "#/requirement-qa?tab=coverage&ids=" + ",".join(map(str, ids)),
+                "result": {"totals": t, "gaps": res["coverage"]["gaps"], "runs": runs, "defects": verdicts}}
 
     def _step_performance(self, m, step, conv, progress):
         p = {k: step["params"][k] for k in ("kind", "users", "duration_s", "name") if step["params"].get(k)}

@@ -209,6 +209,12 @@ def build_runtime(
             log.info(f"{n} QA plan(s) were interrupted by the last shutdown; Resume continues them")
     except Exception as exc:  # noqa: BLE001 - SkyGuard starts; the Command Center says why plans cannot run
         log.warning(f"Could not check interrupted QA plans: {exc}")
+    # 23.18.0: Requirement-Driven QA (stories, change requests, defects) and Guided Browser Testing
+    from .reqqa.engine import RequirementQAService
+    from .reqqa.guided import GuidedTestingService
+
+    rt.reqqa = RequirementQAService(rt)
+    rt.guided_testing = GuidedTestingService(rt)
     return rt
 
 

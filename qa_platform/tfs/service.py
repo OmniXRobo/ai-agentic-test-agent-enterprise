@@ -7,6 +7,7 @@ sample data: if TFS is unreachable the caller gets a structured error.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -74,6 +75,10 @@ EDITABLE_FIELDS = {
     "repro_steps": "Microsoft.VSTS.TCM.ReproSteps",
     "acceptance_criteria": "Microsoft.VSTS.Common.AcceptanceCriteria",
 }
+
+# 23.18.0: read with a work item's detail for change request and defect analysis
+PROCESS_FIELD_PREFIXES = ("Microsoft.VSTS.CMMI.", "Microsoft.VSTS.TCM.", "Microsoft.VSTS.Build.",
+                          "Microsoft.VSTS.Common.")
 
 TEST_PARAMETER_FIELDS = ("Microsoft.VSTS.TCM.Parameters", "Microsoft.VSTS.TCM.LocalDataSource")
 
@@ -944,9 +949,33 @@ class TfsService:
                 "attachments": attachments,
                 "traceability": self._traceability(links),
                 "web_url": (raw.get("_links") or {}).get("html", {}).get("href"),
+                # 23.18.0 Requirement-Driven QA: the process fields of change requests and bugs (CMMI Justification,
+                # Impact on ..., Symptom, Found in environment, System Info, Resolved Reason, builds)
+                "process_fields": {k: v for k, v in fields.items() if k.startswith(PROCESS_FIELD_PREFIXES)
+                                   and k not in ("Microsoft.VSTS.TCM.Steps", "Microsoft.VSTS.TCM.ReproSteps",
+                                                 "Microsoft.VSTS.Common.AcceptanceCriteria")},
             }
 
         return self.cache.get_or_set(("detail", self.active_mode(), int(item_id)), lambda: self._with_client(run))
+
+    def comments(self, item_id: int, top: int = 30) -> list[dict[str, Any]]:
+        """23.18.0: the Discussion comments of a work item (developer notes on a bug), newest first. Servers without
+        the comments API (TFS 2017 and older) give an empty list."""
+        def run(c: AzureDevOpsClient) -> list[dict[str, Any]]:
+            try:
+                data = c.request("GET", f"_apis/wit/workItems/{int(item_id)}/comments", params={"$top": top},
+                                 api_version="7.0-preview.3")
+            except QAError as exc:
+                if exc.error_code in ("TFS_NOT_FOUND", "TFS_REQUEST_FAILED", "TFS_INVALID_RESPONSE"):
+                    return []  # no comments API on this server version
+                raise
+            out = []
+            for x in (data or {}).get("comments") or []:
+                out.append({"by": _identity(x.get("createdBy")), "at": x.get("createdDate"),
+                            "text": re.sub(r"<[^>]+>", " ", str(x.get("text") or "")).strip()})
+            return out
+
+        return self.cache.get_or_set(("comments", self.active_mode(), int(item_id)), lambda: self._with_client(run))
 
     def _traceability(self, links: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         try:
