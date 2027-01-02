@@ -129,7 +129,7 @@ class RequirementQAService:
         crit_text = {c["id"]: c["text"] for c in req["criteria"]}
         roles = list(dict.fromkeys(m.group(0).lower().rstrip("s") for m in analysis._ROLE.finditer(analysis.text_of(req))))[:3]
         for n, c in enumerate(cases, 1):
-            c["key"] = hashlib.sha1(f"{c['category']}|{c['title'].lower()}".encode()).hexdigest()[:12]
+            c["key"] = hashlib.sha1(f"{c['category']}|{c['title'].lower()}".encode(), usedforsecurity=False).hexdigest()[:12]
             c["local_id"] = f"{req['ref']}-TC{n:02d}"
             c["data"] = test_data.for_case(c, " ".join(crit_text.get(a, "") for a in c["ac_ids"]), roles, n)
         a = {"requirement": req, "testing_types": types, "cases": cases, "impact": analysis.impact(req),

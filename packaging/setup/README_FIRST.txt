@@ -1,14 +1,29 @@
-SkyGuard QA 23.16.1 - cumulative upgrade from SGQA-23.3.35 (many generated test cases created in a TFS suite at
-once, on top of 23.16.0: fast voice commands and one element engine)
+SkyGuard QA 23.18.0 - cumulative upgrade from SGQA-23.3.35 (Requirement-Driven QA, Guided Browser Testing &
+Playwright Recorder and the AI QA Orchestrator in Voice Radar, on top of 23.16.1)
 ===============================================================================================
 
 WHAT THIS IS
   One upgrade that brings any installed SkyGuard QA from 23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1,
   23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0,
-  23.14.1, 23.15.0, 23.15.1 or 23.16.0 to 23.16.1, including every release in between. Any other version is refused and nothing is
+  23.14.1, 23.15.0, 23.15.1, 23.16.0 or 23.16.1 to 23.18.0, including every release in between. Any other version is refused and nothing is
   changed. No internet. Windows 10 (1909 or later) or Windows 11.
 
-  New in 23.16.1 (details: PATCH_CHANGELOG.md, cause: ROOT_CAUSE_ANALYSIS.md, limits: KNOWN_LIMITATIONS.md):
+  New in 23.18.0 (details: PATCH_CHANGELOG.md, REQUIREMENT_DRIVEN_QA.md, VOICE_QA_ORCHESTRATOR.md,
+  fixes: ROOT_CAUSE_ANALYSIS.md, limits: KNOWN_LIMITATIONS.md):
+  - REQUIREMENT-DRIVEN QA (Test Design). User stories, change requests and defects from TFS are analysed into a
+    test strategy, a test plan with suites, test cases, synthetic test data and a coverage matrix measured on the
+    acceptance criteria. Everything is saved in TFS linked to the work item; running it twice creates nothing twice.
+    Failed tests become draft bugs that reach TFS only after you approve them.
+  - GUIDED BROWSER TESTING & PLAYWRIGHT RECORDER (Automation Studio). Perform a test in a real browser: each step is
+    recorded with screenshots, console errors and failed requests (passwords, codes and tokens masked). A Playwright
+    script is generated and played back, and the approved test case goes to TFS with its evidence.
+  - AI QA ORCHESTRATOR IN VOICE RADAR (23.17.0, not released on its own). The mic writes into the box, Send sends it.
+    A QA instruction becomes a plan with the agent for each step and the approvals it needs; after you approve it,
+    the existing agents run it step by step with live status, Pause / Resume / Cancel / Retry, a QA report and email.
+  - Fixes: "what is running" while an agent runs; time values recorded near midnight.
+  - Two new database migrations (24 and 25, tables only). Everything from 23.16.1 and earlier is kept.
+
+  New in 23.16.1 (details: previous-23.16.1/PATCH_CHANGELOG.md):
   - "CREATE SELECTED TEST CASES IN THIS SUITE" WORKS WITH SELECT ALL. Test Cases page: with many generated test
     cases selected it stopped with "Not found on the TFS server." while one test case at a time worked. All the
     selected cases went to TFS in one request, including the cases set to "Reuse existing #..."; when TFS could not
@@ -109,7 +124,7 @@ WHAT THIS IS
 
   WHERE IS THE SKYGUARD QA FOLDER? (INSTALL_ARABIC_VOICE.cmd, GET_ARABIC_VOICE.ps1, INSTALL_SPEECH_MODEL.cmd)
     Paste this into the File Explorer address bar:  %LOCALAPPDATA%\Programs\AIAgenticTestAgent\app
-    If Setup made a side-by-side copy:              %LOCALAPPDATA%\SkyGuardQA\app-23.16.1
+    If Setup made a side-by-side copy:              %LOCALAPPDATA%\SkyGuardQA\app-23.18.0
     Or right-click the SkyGuard QA shortcut > Open file location.
 
   New in 23.13.3:
@@ -166,19 +181,21 @@ HOW TO INSTALL (5 minutes)
 
 YOUR DATA
   Backed up before anything changes (patch-backups folder in your installation). Never deleted. If any step fails,
-  the previous version is restored automatically. To undo later: patch-tools\23.16.1\ROLLBACK_PATCH.cmd.
+  the previous version is restored automatically. To undo later: patch-tools\23.18.0\ROLLBACK_PATCH.cmd.
   The Arabic voice, the speech models and the voice settings are not touched; Setup verifies they are unchanged.
 
 IN THIS FOLDER
   SkyGuard_SGQA-23.3.35_to_Latest_Offline_Setup.exe   the installer (wizard; unattended: /S /APP="<folder>")
   INSTALLATION_GUIDE.md          step by step, unattended install, protected folders, rollback, troubleshooting
-  PATCH_CHANGELOG.md             what is new in 23.16.1
-  USER_GUIDE.md                  creating many generated test cases in a suite, step by step
+  PATCH_CHANGELOG.md             what is new in 23.18.0
+  USER_GUIDE.md                  Requirement-Driven QA, guided testing and the orchestrator, step by step
+  REQUIREMENT_DRIVEN_QA.md       Requirement-Driven QA and Guided Browser Testing in full
+  VOICE_QA_ORCHESTRATOR.md       the AI QA Orchestrator in Voice Radar in full
   previous-23.16.0\              voice and element engine reports of 23.16.0 (measured)
   COMPATIBILITY_MATRIX.md        Fuse, ActiveMQ, ZAP, SMTP, browser and Windows versions: tested or not
   DEPENDENCY_INVENTORY.md        what each feature needs, all offline
   ROOT_CAUSE_ANALYSIS.md         what was found and changed, and why
-  RELEASE_INCLUSION_MANIFEST.md  every release included (23.4.0 to 23.16.1) and what each one added
+  RELEASE_INCLUSION_MANIFEST.md  every release included (23.4.0 to 23.18.0) and what each one added
   SECURITY_REPORT.md             security checks, controls and residual risks
   sbom.cdx.json                  software bill of materials (CycloneDX 1.5)
   TEST_REPORT.md, test-results\  what was tested, passed, failed, skipped or not executed
