@@ -1,4 +1,4 @@
-; SkyGuard QA cumulative upgrade wizard: SGQA-23.3.35 (or any later release up to 23.11.2) to the latest release.
+; SkyGuard QA cumulative upgrade wizard: SGQA-23.3.35 (or any later release up to 23.16.1) to the latest release.
 ;
 ; Welcome -> Detect -> Backup -> Install -> Verify -> Finish. Per user, no administrator rights (RequestExecutionLevel
 ; user), offline. The work is done by install_patch.py with the application's own Python (the same installer the
@@ -90,7 +90,7 @@ Var hStop
 !define MUI_ABORTWARNING
 !define MUI_ABORTWARNING_TEXT "Cancel the upgrade? Nothing has been changed yet."
 !define MUI_WELCOMEPAGE_TITLE "Upgrade SkyGuard QA to ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "Publisher: ${PUBLISHER}$\r$\n$\r$\nThis wizard upgrades an installed SkyGuard QA (version 23.3.35 or any later release up to 23.11.2) to ${VERSION} in one step. It includes every release in between.$\r$\n$\r$\n\
+!define MUI_WELCOMEPAGE_TEXT "Publisher: ${PUBLISHER}$\r$\n$\r$\nThis wizard upgrades an installed SkyGuard QA (version 23.3.35 or any later release up to 23.16.1) to ${VERSION} in one step. It includes every release in between.$\r$\n$\r$\n\
 New: API Testing, scheduled API tests and Integration Comparisons, more Agent Workflow agents, a larger Python editor and AI Agent fixes.$\r$\n$\r$\n\
 It works offline and changes nothing outside the SkyGuard QA folders. Your data is backed up first and is never deleted; if anything fails, the previous version is restored automatically.$\r$\n$\r$\n\
 Close SkyGuard QA if it is open, then press Next."
@@ -281,7 +281,7 @@ Function ShowDetect
     StrCpy $1 "Installed version: $Version$\r$\nTarget version: ${VERSION}$\r$\nApplication: $App$\r$\nData (kept): $DataDir$\r$\n$\r$\n$Message"
     EnableWindow $0 1
   ${Else}
-    StrCpy $1 "Cannot upgrade this folder.$\r$\n$\r$\n$Message$\r$\n$\r$\nSupported versions: 23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2 (and ${VERSION} again, to repair)."
+    StrCpy $1 "Cannot upgrade this folder.$\r$\n$\r$\n$Message$\r$\n$\r$\nSupported versions: 23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1, 23.15.0, 23.15.1, 23.16.0, 23.16.1 (and ${VERSION} again, to repair)."
     EnableWindow $0 0
   ${EndIf}
   ${NSD_SetText} $hResult "$1"

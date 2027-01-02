@@ -1,6 +1,10 @@
-r"""SkyGuard QA 23.16.1 cumulative upgrade from 23.3.35 (includes 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2,
+r"""SkyGuard QA 23.18.0 cumulative upgrade from 23.3.35 (includes 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2,
 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, 23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1, 23.15.0,
-23.15.1 and 23.16.0).
+23.15.1, 23.16.0, 23.16.1 and 23.17.0).
+23.18.0 adds Requirement-Driven QA (user stories, change requests and defects from TFS analysed into a strategy, plan,
+suites, test cases, data and scripts, linked back to the work item) and Guided Browser Testing & Playwright Recorder.
+23.17.0 (never released on its own) adds the AI QA Orchestrator in Voice Radar: dictate, Send, a plan to approve, then
+the existing agents run it step by step. Migrations 24 and 25 add their tables.
 23.16.1 makes "Create selected test cases in this suite" work for many test cases at once (it stopped with "Not found
 on the TFS server." while one test case at a time worked): a reused test case TFS cannot find no longer fails the whole
 request, it is replaced by a new test case; each test case reaches the suite even when TFS refuses another one; created
@@ -66,13 +70,13 @@ Every step is printed; nothing is downloaded.
     python install_patch.py rollback --app <app folder> [--backup <backup folder>] [--restore-database]
 
 apply:
-  1. detects the installation and its version (23.3.35 to 23.16.0; 23.16.1 to apply again); any other version is
+  1. detects the installation and its version (23.3.35 to 23.16.1; 23.18.0 to apply again); any other version is
      refused before anything is changed (``detect`` prints what was found as JSON, for the Setup wizard),
   2. checks every file of the patch against PATCH_MANIFEST.json (SHA-256), the OCR wheels included,
   3. checks free disk space and that the application and data folders can be written. A protected application folder
      (for example a machine-wide programs folder, which a standard user cannot change) is never forced: the installer stops and
      explains, or with --side-by-side <folder> copies the application to a folder of the user (by default
-     %LOCALAPPDATA%\SkyGuardQA\app-23.16.1), patches that copy and writes START_SKYGUARD_23.16.1.cmd next to it; the
+     %LOCALAPPDATA%\SkyGuardQA\app-23.18.0), patches that copy and writes START_SKYGUARD_23.18.0.cmd next to it; the
      original folder and the data are not changed,
   4. checks the application is not running (its port does not answer),
   5. backs up every application file it replaces, the database and the agent's knowledge database (SQLite online
@@ -118,12 +122,12 @@ import time
 import zipfile
 from pathlib import Path
 
-PATCH_VERSION = "23.16.1"
+PATCH_VERSION = "23.18.0"
 BASELINE = ("23.3.35, 23.4.0, 23.5.0, 23.6.0, 23.6.1, 23.7.0, 23.7.1, 23.7.2, 23.8.0, 23.9.0, 23.10.0, 23.11.0, 23.11.1, "
-            "23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1, 23.15.0, 23.15.1 or 23.16.0")
+            "23.11.2, 23.12.0, 23.13.0, 23.13.1, 23.13.2, 23.13.3, 23.14.0, 23.14.1, 23.15.0, 23.15.1, 23.16.0 or 23.16.1")
 RELEASES = ("23.3.35", "23.4.0", "23.5.0", "23.6.0", "23.6.1", "23.7.0", "23.7.1", "23.7.2", "23.8.0", "23.9.0", "23.10.0",
             "23.11.0", "23.11.1", "23.11.2", "23.12.0", "23.13.0", "23.13.1", "23.13.2", "23.13.3", "23.14.0", "23.14.1", "23.15.0", "23.15.1",
-            "23.16.0")
+            "23.16.0", "23.16.1")
 BASELINES = (*RELEASES, PATCH_VERSION)
 OCR_PACKAGES = ("rapidocr", "onnxruntime", "cv2", "numpy", "PIL")
 MSVC_DIR = "_msvc"  # Microsoft C++ runtime DLLs for the OCR worker (see ocr_worker._load_msvc)
@@ -776,8 +780,26 @@ ok = (ts.suite_member_id({'workItem': {'id': 5}}) == 5 and ts.suite_member_id({'
 print('ok' if ok else '23.16.1 bulk create in a suite incomplete')
 """
 
+RELEASE_231800_LOAD = r"""
+from pathlib import Path
+from qa_platform.voice.mission import MissionService, MasterOrchestrator
+from qa_platform.reqqa.engine import RequirementQAService
+from qa_platform.reqqa.guided import GuidedTestingService
+from qa_platform.reqqa import analysis
+from qa_platform.api import missions, reqqa
+from qa_platform.tfs import readiness
+ok = (hasattr(MissionService, 'plan') and hasattr(MissionService, 'approve') and hasattr(MissionService, 'cancel')
+      and hasattr(RequirementQAService, '__init__') and hasattr(GuidedTestingService, '__init__')
+      and callable(analysis.automatable) and callable(analysis.scenarios)
+      and missions.router is not None and reqqa.router is not None and hasattr(readiness, 'READY_NAME')
+      and Path('web/js/mission-panel.js').is_file() and Path('web/js/pages/requirement-qa.js').is_file())
+print('ok' if ok else '23.17.0 orchestrator or 23.18.0 requirement-driven QA incomplete')
+"""
+
 ITEST_TABLES = {"itest_targets", "itest_runs", "itest_results", "itest_cases", "itest_audit", "sec_findings", "sec_app_maps",
                 "ai_analyses", "email_outbox"}
+# 23.18.0: migrations 24 (AI QA Orchestrator) and 25 (Requirement-Driven QA, Guided Browser Testing)
+QA_FLOW_TABLES = {"missions", "mission_audit", "reqqa_requirements", "reqqa_strategies", "reqqa_cases", "reqqa_guided"}
 VOICE_SECTION_KEYS = ("stt_engine", "stt_api", "language", "fw_model", "fw_port", "fw_compute_type", "radio_voice",
                       "arabic_voice_gender", "tts_voice", "speak_replies")
 
@@ -990,6 +1012,11 @@ def verify(app: Path, data: Path, python: str, before_counts: dict[str, int] | N
         check("Many test cases created in a suite at once (23.16.1)", r161 == "ok", r161)
     except PatchError as exc:
         check("Many test cases created in a suite at once (23.16.1)", False, str(exc))
+    try:
+        r180 = run_py(python, app, data, RELEASE_231800_LOAD).splitlines()[-1]
+        check("AI QA Orchestrator and Requirement-Driven QA (23.17.0, 23.18.0)", r180 == "ok", r180)
+    except PatchError as exc:
+        check("AI QA Orchestrator and Requirement-Driven QA (23.17.0, 23.18.0)", False, str(exc))
     # 23.14.0: the Arabic voice and speech model are detected and reported, never installed or downloaded here
     inv = voice_inventory(app, data)
     report["voice"] = inv
@@ -1062,6 +1089,8 @@ def verify(app: Path, data: Path, python: str, before_counts: dict[str, int] | N
         check("Login sign-in method column", "auth_method" in cols, "present" if "auth_method" in cols else "missing")
         check("Security, Fuse and ActiveMQ tables", ITEST_TABLES <= tables,
               "present" if ITEST_TABLES <= tables else "missing: " + ", ".join(sorted(ITEST_TABLES - tables)))
+        check("Orchestrator and Requirement-Driven QA tables", QA_FLOW_TABLES <= tables,
+              "present" if QA_FLOW_TABLES <= tables else "missing: " + ", ".join(sorted(QA_FLOW_TABLES - tables)))
         if before_counts is not None:
             after = row_counts(db)
             lost = {t: (n, after.get(t, 0)) for t, n in before_counts.items() if after.get(t, 0) < n}
@@ -1102,7 +1131,7 @@ def apply(args: argparse.Namespace) -> int:
     patch_dir = Path(__file__).resolve().parent
     python = args.python or sys.executable
     step(f"SkyGuard QA {PATCH_VERSION}: cumulative upgrade from 23.3.35 "
-         "(23.4.0 + 23.5.0 + 23.6.0 + 23.6.1 + 23.7.0 + 23.7.1 + 23.7.2 + 23.8.0 + 23.9.0 + 23.10.0 + 23.11.0 + 23.11.1 + 23.11.2 + 23.12.0 + 23.13.0 + 23.13.1 + 23.13.2 + 23.13.3 + 23.14.0 + 23.14.1 + 23.15.0 + 23.15.1 + 23.16.0 + 23.16.1)")
+         "(23.4.0 + 23.5.0 + 23.6.0 + 23.6.1 + 23.7.0 + 23.7.1 + 23.7.2 + 23.8.0 + 23.9.0 + 23.10.0 + 23.11.0 + 23.11.1 + 23.11.2 + 23.12.0 + 23.13.0 + 23.13.1 + 23.13.2 + 23.13.3 + 23.14.0 + 23.14.1 + 23.15.0 + 23.15.1 + 23.16.0 + 23.16.1 + 23.17.0 + 23.18.0)")
     app, root, data = locate(args.app, args.data)
     before = version_of(app)
     if not writable(app):
